@@ -1,0 +1,26 @@
+[package]
+name = "crystalx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A small, portable X11 server that shows X windows as native desktop windows"
+
+# No X11 libraries, at build time or run time, on any platform. On Linux
+# crystalX is a Wayland client only: libwayland-client and libxkbcommon are
+# loaded when it starts, and nothing needs to be installed to build it.
+[dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
+fontdue = "0.9"
+# wayland-data-control: the clipboard through Wayland (wlroots, KDE, and
+# GNOME 47 and later), so arboard never falls back to an X server
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+opt-level = 1
