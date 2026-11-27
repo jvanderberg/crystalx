@@ -15,12 +15,18 @@ You don't need `-X` or `-Y`, or an X installation on your own machine.
 crystalX has its own core fonts, colour names and cursors, and uses no
 X11 libraries on any platform, at build time or run time. It runs the
 stock Xt/Athena programs of a Linux distribution (xterm, also with
-`-fa`, xedit, xclock, xcalc, xlogo, xeyes, xload, xgc, xfontsel) and
-everything [`x11.h`](https://github.com/jvanderberg/rp2350-native-linux/blob/main/extras/lib/x11.h),
-the small X client library of
-[rp2350-native-linux](https://github.com/jvanderberg/rp2350-native-linux),
-uses: shapes, images, core fonts, RENDER, cursors and the clipboard. GTK,
+`-fa`, xedit, xclock, xcalc, xlogo, xeyes, xload, xgc, xfontsel). GTK,
 Qt and GNOME aren't the aim.
+
+It also runs the windowed programs of
+[rp2350-native-linux](https://github.com/jvanderberg/rp2350-native-linux),
+Linux on a Raspberry Pi RP2350 microcontroller: a terminal, a file
+manager, a system monitor and games, which run on the board and show
+their windows here over ssh. They are written with that project's
+[`x11.h`](https://github.com/jvanderberg/rp2350-native-linux/blob/main/extras/lib/x11.h),
+a single C header that speaks the X11 protocol itself, with no Xlib.
+crystalX supports everything it uses: shapes, images, core fonts,
+RENDER, cursors and the clipboard.
 
 On a high-density screen everything is drawn at the screen's own
 resolution rather than enlarged, while programs see an ordinary screen
@@ -158,16 +164,17 @@ each request at that resolution:
 - what a program sends as pixels (PutImage, and RENDER glyphs drawn by
   the program, as Xft's are in `xterm -fa`) is enlarged, since that is
   all there is. The HIDPI extension below lets a program send its glyphs
-  at full resolution, and `x11.h` does.
+  at full resolution, and programs written with `x11.h` (see above) do.
 
 GetImage gives back X pixels, each one the device pixel at its centre, so
 programs that read the screen back still work.
 
 ## The HIDPI extension
 
-`x11.h` draws its TrueType text itself and sends the glyph images to the
-server as RENDER glyphs. On a 2x screen those would be enlarged. HIDPI
-fixes that with two requests, under the extension name `HIDPI`:
+A program that draws its own TrueType text, as programs written with
+`x11.h` do, sends the server images of its glyphs (RENDER glyphs). On a
+2x screen those would be enlarged. HIDPI, an extension of crystalX's
+own, fixes that with two requests, under the extension name `HIDPI`:
 
 | Request | Minor | Layout | Effect |
 |---|---|---|---|
@@ -175,10 +182,10 @@ fixes that with two requests, under the extension name `HIDPI`:
 | SetGlyphSetScale | 1 | 12 bytes: opcode, 1, length 3, GLYPHSET, CARD32 scale (1-8) | That glyph set's images, origins and advances are in 1/scale X pixels |
 
 `x11.h` asks for the scale, renders its glyphs at that many times the size
-and marks its glyph sets with it. Programs need no change, and keep
-measuring and positioning in X pixels. On any other server the extension
-isn't there and nothing changes. `X11_HIDPI=0` turns it off, for
-comparison.
+and marks its glyph sets with it. Programs written with it need no
+change, and keep measuring and positioning in X pixels. On any other
+server the extension isn't there and nothing changes. `X11_HIDPI=0`
+turns it off, for comparison.
 
 ## Fonts
 
