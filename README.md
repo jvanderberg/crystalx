@@ -1,18 +1,26 @@
-# crystalX - a small, portable X server
+# crystalX - a tabbed terminal with an X server inside
 
-crystalX is an X11 server in about 7,400 lines of Rust, in one
-self-contained binary. It shows each X window as a window of the desktop
-it runs on, with that desktop's title bars, focus and clipboard, so X
-programs on another machine (over SSH) sit among your own windows. It needs no X installation: the core fonts, the colour names
-and the cursor font are built in, and it uses no X11 libraries on any
-platform, at build time or run time.
+crystalX is a terminal with tabs, and an X11 server, in one
+self-contained binary of about 10,000 lines of Rust. It starts with a
+terminal running your shell. When you `ssh` somewhere from it and run an
+X program there, the program's window opens as a new tab, next to the
+terminal it came from, so text terminals and X programs sit side by
+side in one window:
 
-It covers what [`x11.h`](https://github.com/jvanderberg/rp2350-native-linux/blob/main/extras/lib/x11.h), the small X client library of
+    $ ssh pi@raspberrypi        # X is forwarded by itself
+    pi@raspberrypi:~ $ xedit notes.txt &
+    pi@raspberrypi:~ $ xterm &
+
+You don't need `-X` or `-Y`, or an X installation on your own machine.
+crystalX has its own core fonts, colour names and cursors, and uses no
+X11 libraries on any platform, at build time or run time. It runs the
+stock Xt/Athena programs of a Linux distribution (xterm, also with
+`-fa`, xedit, xclock, xcalc, xlogo, xeyes, xload, xgc, xfontsel) and
+everything [`x11.h`](https://github.com/jvanderberg/rp2350-native-linux/blob/main/extras/lib/x11.h),
+the small X client library of
 [rp2350-native-linux](https://github.com/jvanderberg/rp2350-native-linux),
-uses (shapes, images, core fonts, RENDER, cursors, the clipboard) and enough of the rest for the stock
-Xt/Athena programs of a Linux distribution: xterm (also with `-fa`),
-xedit, xclock, xcalc, xlogo, xeyes, xload, xgc, xfontsel. GTK, Qt and
-GNOME aren't the aim.
+uses: shapes, images, core fonts, RENDER, cursors and the clipboard. GTK,
+Qt and GNOME aren't the aim.
 
 On a high-density screen everything is drawn at the screen's own
 resolution rather than enlarged, while programs see an ordinary screen
@@ -21,68 +29,117 @@ of points, so nothing comes out small or blurry (see below).
 It runs on macOS, and on Linux as a Wayland client: there the binary
 links only libc and loads libwayland-client and libxkbcommon when it
 starts, so building it needs nothing installed besides Rust. Windows
-should work through the same crates; it type-checks, but hasn't been run.
+should work through the same crates; it compiles, but hasn't been run.
 
     cargo build --release
-    ./target/release/crystalx           # display :1
+    ./target/release/crystalx
 
-Then, from a terminal on the same machine:
+## Tabs
+
+- **Terminals** run your login shell (`$SHELL`) through Alacritty's
+  terminal emulator, in DejaVu Sans Mono, with 10,000 lines of history.
+  Dragging selects text, a double click selects a word and a triple click
+  a line. The wheel scrolls back, unless the program asked for the mouse
+  (vim, less, mc); hold Shift to select anyway.
+- **X programs** each get a tab. Their main window is resized to fill it.
+  A program that can't be that size (xcalc, xclock) is centred instead.
+  Dialogs float over their program's tab and take the keyboard while they
+  are open. Menus show over everything, moved back inside the window if
+  they would run off it. Closing an X tab asks the program to close the
+  window, as a window manager's close button would.
+- A tab's colour strip shows which terminal its X programs came from.
+  Their tabs open right after it.
+
+| Keys (macOS; Ctrl-Shift elsewhere) | What they do |
+|---|---|
+| Cmd-T | A new terminal |
+| Cmd-W | Close the tab |
+| Cmd-1 ... Cmd-8, Cmd-9 | That tab, the last tab |
+| Cmd-Shift-] / [, Ctrl-Tab / Ctrl-Shift-Tab | The next or previous tab |
+| Cmd-C / Cmd-V | Copy the terminal's selection; paste into the terminal |
+| Cmd-Q | Quit |
+
+The mouse's middle button, or Option-click on a Mac, pastes into a
+terminal or an X program. In a terminal, Option is Meta (Alt-b, Alt-f
+and the like work in the shell). In X programs it is Alt (Mod1), and Cmd
+is Super (Mod4). The keyboard is a US layout.
+
+### How the forwarding works
+
+Each terminal tab is a display of its own, `:1`, `:2` and so on, all
+served by the one server. That is how crystalX knows which terminal a
+program came from. Its shell gets:
+
+- `DISPLAY` and `XAUTHORITY`. Every connection must give crystalX's
+  MIT-MAGIC-COOKIE-1, made afresh each time crystalX starts and kept in a
+  private directory, so other users of the machine can't use the
+  displays.
+- An `ssh` first on `PATH` that runs the real one with
+  `-o ForwardX11=yes -o ForwardX11Trusted=yes`, when you use it at a
+  terminal (not when git or a script runs ssh), plus a stand-in for the
+  one `xauth` command ssh uses, so ssh hands the remote programs' X
+  connections over with the cookie. zsh and bash put it back first on
+  `PATH` after macOS's `path_helper` reorders the path.
+
+The remote machine needs `X11Forwarding yes` in its sshd configuration
+(the default on most Linux distributions) and `xauth` installed, as for
+any `ssh -X`. Local X programs, on Linux, work in a terminal tab too.
+
+## As a plain X server
+
+    crystalx --windows [:N] [--tcp [ADDR]]
+
+`--windows` gives the X server alone. Each X window is a window of the
+desktop, with the system's title bar, focus and clipboard, and anything
+can connect to display `:N` (default 1):
 
     export DISPLAY=:1
     ssh -Y user@REMOTE xterm
 
-`ssh -Y` gives the remote machine's programs a display that ends at
-crystalX. Or let the remote machine connect directly (see the security
-note below):
+Or let the remote machine connect directly (see the security note):
 
-    ./target/release/crystalx --tcp 0.0.0.0
+    crystalx --windows --tcp 0.0.0.0
     # on the remote machine:  DISPLAY=THIS-MACHINE:1 xterm
+
+Moving, resizing, closing (the program gets `WM_DELETE_WINDOW` when it
+asks for that, otherwise it is disconnected) and focus all work through
+the desktop. Menus and popups are borderless windows that stay on top.
+Cmd-Q quits, and Cmd-W closes a window.
 
 ## Options
 
-    crystalx [:N] [--tcp [ADDR]] [--scale N] [--headless [--size WxH]]
-            [--no-primary] [--no-emulate-middle] [--verbose] [--trace]
+    crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N] [--headless [--size WxH]]
+             [--no-primary] [--no-emulate-middle] [--verbose] [--trace]
 
 | Option | What it does |
 |---|---|
-| `:N` | The display number (default 1): the socket `/tmp/.X11-unix/XN`. crystalX won't take one in use, so it can run beside XQuartz's `:0` |
+| `--windows` | The X server alone, each X window a window of the desktop (above) |
+| `:N` | The display number: the socket `/tmp/.X11-unix/XN`. With `--windows` (default 1) it is the display; with tabs, terminals get displays from N up, and N itself is opened for other programs only if it is given. crystalX won't take a display in use, so it can run beside XQuartz's `:0` |
 | `--tcp [ADDR]` | Also listen on TCP port 6000+N at ADDR, by default 127.0.0.1 |
 | `--scale N` | Device pixels per X pixel, 1-4. By default it is the largest screen scale, rounded up: 2 on a Retina Mac or other high-density screen |
 | `--headless` | No windows: draw in memory, driven by commands on stdin (see Testing) |
 | `--size WxH` | The headless screen in X pixels (default 1920x1080) |
 | `--no-primary` | Don't copy the PRIMARY selection (what's selected) to the clipboard, only CLIPBOARD |
 | `--no-emulate-middle` | Don't treat Option-click as the middle button (it does on macOS, by default) |
-| `--verbose` | Log clients, font choices and protocol errors |
+| `--verbose` | Log clients, font choices, tabs and protocol errors |
 | `--trace` | And every request |
 
 **Security.** X has no permissions inside a display: any client can read
-other windows, the keyboard and the clipboard. crystalX doesn't check
-authorisation cookies, so anyone who can reach its socket can use the
-display. The Unix socket is only reachable on this machine. With
-`--tcp 0.0.0.0` anyone on the network can connect, so do it only on a
-network you trust, or use `ssh -Y`, which needs nothing exposed.
+other windows, the keyboard and the clipboard. In tabs, crystalX checks
+the cookie above on every connection, including `:N` and TCP. With
+`--windows` it checks nothing, so anyone who can reach its socket can
+use the display. The Unix socket is only reachable on this machine. With
+`--windows --tcp 0.0.0.0` anyone on the network can connect, so do that
+only on a network you trust, or use `ssh -Y`, which needs nothing
+exposed.
 
-## Using it
-
-- Each top-level X window is a desktop window with the system's title bar.
-  Moving, resizing, closing (the program gets `WM_DELETE_WINDOW` when it
-  asks for that, otherwise it is disconnected) and focus all work through
-  the desktop. Menus and popups (override-redirect windows) are borderless
-  windows that stay on top.
-- On a Mac, Cmd-Q quits crystalX and Cmd-W closes the window. On Linux it
-  needs a Wayland session (`WAYLAND_DISPLAY`); it won't run inside an X
-  session. Option-click
-  is the middle button (pasting in xterm). The trackpad or wheel scrolls,
-  one X click (buttons 4-7) per 15 points.
-- The clipboard is shared both ways. Copying in an X program puts the text
-  on the system clipboard, and so does selecting text (the PRIMARY selection),
-  unless `--no-primary` is given. Text copied outside becomes both
-  CLIPBOARD and PRIMARY, so a middle click in xterm pastes it. On Linux
-  this needs a compositor with the data-control protocol (wlroots
-  compositors, KDE, GNOME 47 and later); elsewhere the clipboard isn't
-  shared.
-- The keyboard is a US layout. Option isn't a compose key: it is Alt
-  (Mod1); Cmd is Super (Mod4).
+**The clipboard** is shared both ways. Copying in an X program puts the
+text on the system clipboard, and so does selecting text (the PRIMARY
+selection), unless `--no-primary` is given. Text copied outside becomes
+both CLIPBOARD and PRIMARY, so a middle click in xterm pastes it. On
+Linux this needs a compositor with the data-control protocol (wlroots
+compositors, KDE, GNOME 47 and later); elsewhere the clipboard isn't
+shared with X programs.
 
 ## High-density screens
 
@@ -191,14 +248,29 @@ For example:
         crystalx :5 --headless &
     DISPLAY=:5 xterm
 
-The same commands work on stdin without `--headless`.
+The same commands work on stdin with a window. The tabbed window adds
+its own, which go through the same paths as the mouse and keyboard:
+
+| Command | What it does |
+|---|---|
+| `snap FILE` | Save the whole window as a PNG, at the scale |
+| `tabs` | Print the tabs, which one is active, and where the keyboard goes |
+| `tab N`, `newtab`, `close` | Show tab N; open a terminal; close the tab shown |
+| `send TEXT` | Type into the terminal shown (`\n`, `\r`, `\t`, `\e` for control characters) |
+| `point X Y`, `press B`, `release B` | The pointer, in points from the window's top left, and a button |
+| `focused 1` / `focused 0` | As if the window got or lost the system's focus |
+| `resize W H` | Ask for a window size, in points |
 
 ## Layout
 
 | File | What it is |
 |---|---|
 | `main.rs` | Options, start-up, the headless loop |
-| `gui.rs` | Desktop windows (winit), drawing to them (softbuffer), input, the clipboard (arboard) |
+| `tabs.rs` | The tabbed window (winit, softbuffer): the tab bar, X windows in tabs, input, the clipboard (arboard) |
+| `term.rs` | A terminal tab: alacritty_terminal and its pty, drawing, keys and the mouse |
+| `auth.rs` | Each terminal's environment: its display, the cookie, the `ssh` and `xauth` wrappers |
+| `ui.rs` | Drawing for crystalX's own window: rectangles, text, putting a frame on the screen |
+| `gui.rs` | `--windows`: each X window a window of the desktop |
 | `net.rs` | Sockets, one reader and one writer thread per client |
 | `server.rs` | Clients, the request dispatch, atoms, properties, selections, colours |
 | `window.rs` | The window tree, events, grabs, focus, cursors, composing a top level for display |

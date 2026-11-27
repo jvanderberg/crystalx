@@ -25,6 +25,8 @@ pub struct Client {
     pub seq: u16,
     pub setup: bool,
     pub bigreq: bool,
+    /// the display number it connected to (each terminal tab has its own)
+    pub display: u32,
 }
 
 #[derive(Clone)]
@@ -89,6 +91,11 @@ pub struct Server {
     pub dummy: PixRef,
     pub verbose: bool,
     pub trace: bool,
+    /// the MIT-MAGIC-COOKIE-1 a client must give, if any
+    pub cookie: Option<[u8; 16]>,
+    /// where the root's (0, 0) is on the system's screen, in points, when
+    /// the root isn't the screen (the tabbed window)
+    pub screen_origin: Option<(f64, f64)>,
     major: u8,
     minor: u8,
 }
@@ -137,6 +144,8 @@ impl Server {
             dummy: Pix::new_ref(1, 1, 24, 1),
             verbose: false,
             trace: false,
+            cookie: None,
+            screen_origin: None,
             major: 0,
             minor: 0,
         };
@@ -164,11 +173,28 @@ impl Server {
 
     // ---- clients ----
 
-    pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream) {
+    pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream, display: u32) {
         self.clients.insert(
             cid,
-            Client { id: cid, out: Vec::new(), tx, stream, inbuf: Vec::new(), seq: 0, setup: false, bigreq: false },
+            Client { id: cid, out: Vec::new(), tx, stream, inbuf: Vec::new(), seq: 0, setup: false, bigreq: false, display },
         );
+    }
+
+    /// The display a top level's client connected to.
+    pub fn display_of(&self, top: u32) -> Option<u32> {
+        let owner = self.wins.get(&top)?.owner;
+        self.clients.get(&owner).map(|c| c.display)
+    }
+
+    fn refuse(&mut self, cid: u32, why: &[u8]) {
+        let mut r = vec![0u8, why.len() as u8, 11, 0, 0, 0, 0, 0];
+        s16(&mut r, 6, (pad4(why.len()) / 4) as u16);
+        r.extend_from_slice(why);
+        pad(&mut r);
+        if let Some(c) = self.clients.get_mut(&cid) {
+            c.out.extend_from_slice(&r);
+        }
+        self.close_client(cid);
     }
 
     /// Bytes from a client: handle every whole request in them.
@@ -238,19 +264,23 @@ impl Server {
         }
         let total = 12 + pad4(g16(b, 6) as usize) + pad4(g16(b, 8) as usize);
         if b[0] != b'l' {
-            let why = b"crystalX serves little-endian clients only";
-            let mut r = vec![0u8, why.len() as u8, 11, 0, 0, 0, 0, 0];
-            s16(&mut r, 6, (pad4(why.len()) / 4) as u16);
-            r.extend_from_slice(why);
-            pad(&mut r);
-            if let Some(c) = self.clients.get_mut(&cid) {
-                c.out.extend_from_slice(&r);
-            }
-            self.close_client(cid);
+            self.refuse(cid, b"crystalX serves little-endian clients only");
             return None;
         }
         if b.len() < total {
             return None;
+        }
+        if let Some(cookie) = self.cookie {
+            let (nl, dl) = (g16(b, 6) as usize, g16(b, 8) as usize);
+            let name = &b[12..12 + nl];
+            let data = &b[12 + pad4(nl)..12 + pad4(nl) + dl];
+            if name != b"MIT-MAGIC-COOKIE-1" || data != cookie {
+                if self.verbose {
+                    eprintln!("crystalx: client {cid} refused: no or wrong MIT-MAGIC-COOKIE-1");
+                }
+                self.refuse(cid, if nl == 0 { b"No protocol specified" } else { b"Invalid MIT-MAGIC-COOKIE-1 key" });
+                return None;
+            }
         }
         let r = self.setup_reply(cid);
         let c = self.clients.get_mut(&cid)?;

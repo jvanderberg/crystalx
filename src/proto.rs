@@ -146,6 +146,7 @@ pub const ATOM_WM_ICON_NAME: u32 = 37;
 pub const ATOM_WM_NAME: u32 = 39;
 pub const ATOM_WM_NORMAL_HINTS: u32 = 40;
 pub const ATOM_WM_SIZE_HINTS: u32 = 41;
+pub const ATOM_WM_TRANSIENT_FOR: u32 = 68;
 
 pub const PREDEFINED_ATOMS: [&str; 68] = [
     "PRIMARY", "SECONDARY", "ARC", "ATOM", "BITMAP", "CARDINAL", "COLORMAP", "CURSOR",

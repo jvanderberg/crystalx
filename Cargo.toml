@@ -15,6 +15,7 @@ fontdue = "0.9"
 # wayland-data-control: the clipboard through Wayland (wlroots, KDE, and
 # GNOME 47 and later), so arboard never falls back to an X server
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+alacritty_terminal = "0.26.0"
 
 [profile.release]
 opt-level = 3

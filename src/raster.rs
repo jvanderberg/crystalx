@@ -53,12 +53,23 @@ impl Pix {
     }
     /// A new size; what was there stays at the top left, the rest is `fill`.
     pub fn resize(&mut self, w: i32, h: i32, fill: u32) {
+        self.resize_at(w, h, fill, 0, 0);
+    }
+
+    /// A new size, what was here moved by (dx, dy) X pixels.
+    pub fn resize_at(&mut self, w: i32, h: i32, fill: u32, dx: i32, dy: i32) {
         let mut n = Pix::new(w, h, self.depth, self.s);
         n.d.fill(fill);
-        let cw = n.pw.min(self.pw) as usize;
-        for y in 0..n.ph.min(self.ph) as usize {
-            let (a, b) = (y * n.pw as usize, y * self.pw as usize);
-            n.d[a..a + cw].copy_from_slice(&self.d[b..b + cw]);
+        let (dx, dy) = (dx * self.s, dy * self.s);
+        let x0 = dx.max(0);
+        let x1 = (dx + self.pw).min(n.pw);
+        if x1 > x0 {
+            for y in dy.max(0)..(dy + self.ph).min(n.ph) {
+                let a = (y * n.pw + x0) as usize;
+                let b = ((y - dy) * self.pw + (x0 - dx)) as usize;
+                let len = (x1 - x0) as usize;
+                n.d[a..a + len].copy_from_slice(&self.d[b..b + len]);
+            }
         }
         *self = n;
     }

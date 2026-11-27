@@ -2,6 +2,7 @@
 //! crystalX: a small, portable X11 server that shows each X window as a
 //! window of the desktop it runs on. See README.md.
 
+mod auth;
 mod colors;
 mod control;
 mod draw;
@@ -15,6 +16,9 @@ mod proto;
 mod raster;
 mod render;
 mod server;
+mod tabs;
+mod term;
+mod ui;
 mod window;
 
 use net::{Msg, Notify};
@@ -23,6 +27,10 @@ use std::sync::{mpsc, Arc, Mutex};
 
 pub struct Args {
     pub display: u32,
+    /// :N was given
+    pub display_set: bool,
+    /// each X window a window of the system, not a tab
+    pub windows: bool,
     pub tcp: Option<String>,
     pub scale: Option<i32>,
     pub headless: bool,
@@ -33,11 +41,14 @@ pub struct Args {
     pub emulate_middle: bool,
 }
 
-const USAGE: &str = "usage: crystalx [:N] [--tcp [ADDR]] [--scale N] [--headless [--size WxH]]
-               [--no-primary] [--no-emulate-middle] [--verbose]
-  :N              display number (default :1): the socket /tmp/.X11-unix/XN
+const USAGE: &str = "usage: crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N]
+               [--headless [--size WxH]] [--no-primary] [--no-emulate-middle] [--verbose]
+  (default)       a window of tabs: terminals, and the X programs run from them
+  --windows       just the X server: each X window a window of its own
+  :N              display number: the socket /tmp/.X11-unix/XN (default :1;
+                  with tabs, terminals get :N on up and :N itself only if given)
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1);
-                  anyone who can reach it can use the display
+                  with --windows, anyone who can reach it can use the display
   --scale N       device pixels per X pixel (default: the screen's, rounded up)
   --headless      no windows: draw in memory (for tests; see README)
   --size WxH      the headless screen (default 1920x1080)
@@ -49,6 +60,8 @@ const USAGE: &str = "usage: crystalx [:N] [--tcp [ADDR]] [--scale N] [--headless
 fn parse_args() -> Args {
     let mut a = Args {
         display: 1,
+        display_set: false,
+        windows: false,
         tcp: None,
         scale: None,
         headless: false,
@@ -71,7 +84,11 @@ fn parse_args() -> Args {
             }
         };
         match s {
-            _ if s.starts_with(':') => a.display = s[1..].parse().unwrap_or_else(|_| die(USAGE)),
+            _ if s.starts_with(':') => {
+                a.display = s[1..].parse().unwrap_or_else(|_| die(USAGE));
+                a.display_set = true;
+            }
+            "--windows" => a.windows = true,
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--scale" => a.scale = next(&mut i).and_then(|x| x.parse().ok()).filter(|x| (1..=4).contains(x)).or_else(|| die(USAGE)),
             "--headless" => a.headless = true,
@@ -106,14 +123,17 @@ fn die<T>(m: &str) -> T {
     std::process::exit(2)
 }
 
-/// Make the server, listening for clients.
-pub fn start(args: &Args, scale: i32, screen: (i32, i32), notify: Notify) -> Server {
+/// Make the server, listening for clients on display :N if listen.
+pub fn start(args: &Args, scale: i32, screen: (i32, i32), notify: Notify, listen: bool) -> Server {
     // millimetres as if 96 X pixels made an inch
     let mm = (screen.0 * 254 / 960, screen.1 * 254 / 960);
     let mut srv = Server::new(scale, screen, mm);
     srv.verbose = args.verbose;
     srv.trace = args.trace;
     srv.sync_primary = args.primary;
+    if !listen {
+        return srv;
+    }
     match net::listen(args.display, args.tcp.clone(), notify) {
         Ok(at) => eprintln!(
             "crystalx: display :{} at {} ({}x{} X pixels, scale {})",
@@ -131,10 +151,10 @@ pub fn start(args: &Args, scale: i32, screen: (i32, i32), notify: Notify) -> Ser
 /// Handle one message from the network or stdin; false to quit.
 pub fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
     match msg {
-        Msg::Accept(serial, stream) => match srv.free_client_id() {
+        Msg::Accept(serial, stream, display) => match srv.free_client_id() {
             Some(cid) => match net::start(serial, stream, notify.clone()) {
                 Ok((tx, s)) => {
-                    srv.connect(cid, tx, s);
+                    srv.connect(cid, tx, s, display);
                     srv.conns.insert(serial, cid);
                     if srv.verbose {
                         eprintln!("crystalx: client {cid} connected");
@@ -159,6 +179,7 @@ pub fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
                 return false;
             }
         }
+        Msg::Term(..) => {}
     }
     srv.flush();
     true
@@ -182,7 +203,7 @@ fn main() {
         let notify: Notify = Arc::new(move |m| {
             let _ = tx.lock().unwrap().send(m);
         });
-        let mut srv = start(&args, args.scale.unwrap_or(2), args.size, notify.clone());
+        let mut srv = start(&args, args.scale.unwrap_or(2), args.size, notify.clone(), true);
         stdin_commands(notify.clone());
         for m in rx {
             if !handle(&mut srv, m, &notify) {
@@ -194,5 +215,9 @@ fn main() {
         return;
     }
     platform::enable_global_pointer(true);
-    gui::run(args, stdin_commands);
+    if args.windows {
+        gui::run(args, stdin_commands);
+    } else {
+        tabs::run(args, stdin_commands);
+    }
 }

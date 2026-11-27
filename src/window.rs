@@ -93,6 +93,40 @@ impl Win {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+pub struct SizeHints {
+    pub min: Option<(i32, i32)>,
+    pub max: Option<(i32, i32)>,
+    pub base: Option<(i32, i32)>,
+    pub inc: Option<(i32, i32)>,
+    pub placed: bool,
+}
+
+impl SizeHints {
+    /// The largest size the hints allow within (w, h); at least the minimum.
+    pub fn fit(&self, w: i32, h: i32) -> (i32, i32) {
+        let (mut fw, mut fh) = (w, h);
+        if let Some((mw, mh)) = self.max {
+            fw = fw.min(mw);
+            fh = fh.min(mh);
+        }
+        if let Some((iw, ih)) = self.inc {
+            let (bw, bh) = self.base.or(self.min).unwrap_or((0, 0));
+            if fw > bw {
+                fw = bw + (fw - bw) / iw * iw;
+            }
+            if fh > bh {
+                fh = bh + (fh - bh) / ih * ih;
+            }
+        }
+        if let Some((mw, mh)) = self.min {
+            fw = fw.max(mw);
+            fh = fh.max(mh);
+        }
+        (fw.max(1), fh.max(1))
+    }
+}
+
 pub enum Cursor {
     /// a glyph of the standard cursor font (cursorfont.h)
     Shape(u16),
@@ -638,6 +672,9 @@ impl Server {
 
     /// Fill part of a window (window coordinates) with its background.
     pub fn paint_bg(&mut self, win: u32, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let Some(wn) = self.wins.get(&win) else { return };
         let Some(pix) = wn.pix.clone() else { return };
         // ParentRelative: the first ancestor's background that isn't
@@ -894,22 +931,43 @@ impl Server {
         Ok(())
     }
 
-    /// A window's new size: what it had stays at the top left (NorthWest),
-    /// the new parts get its background.
+    /// A window's new size. Its bit gravity says what becomes of what it
+    /// showed: Forget (the default) clears it all to the background; the
+    /// others keep it at that corner, edge or the middle, and the new parts
+    /// get the background.
     fn resize_window(&mut self, win: u32, w: i32, h: i32) {
         let Some(wn) = self.wins.get_mut(&win) else { return };
-        let (ow, oh) = (wn.w, wn.h);
+        let (ow, oh, g) = (wn.w, wn.h, wn.bit_gravity);
         wn.w = w;
         wn.h = h;
+        let (dw, dh) = (w - ow, h - oh);
+        let dx = match g {
+            2 | 5 | 8 => dw / 2,
+            3 | 6 | 9 => dw,
+            _ => 0,
+        };
+        let dy = match g {
+            4..=6 => dh / 2,
+            7..=9 => dh,
+            _ => 0,
+        };
         if let Some(p) = &wn.pix {
-            p.borrow_mut().resize(w, h, 0);
+            p.borrow_mut().resize_at(w, h, 0, dx, dy);
         }
-        if w > ow {
-            self.paint_bg(win, ow, 0, w - ow, h);
+        if g == 0 {
+            self.paint_bg(win, 0, 0, w, h);
+            return;
         }
-        if h > oh {
-            self.paint_bg(win, 0, oh, ow.min(w), h - oh);
+        // around what was kept
+        let (kx0, ky0, kx1, ky1) = (dx.max(0), dy.max(0), (dx + ow).min(w), (dy + oh).min(h));
+        if kx1 <= kx0 || ky1 <= ky0 {
+            self.paint_bg(win, 0, 0, w, h);
+            return;
         }
+        self.paint_bg(win, 0, 0, w, ky0);
+        self.paint_bg(win, 0, ky1, w, h - ky1);
+        self.paint_bg(win, 0, ky0, kx0, ky1 - ky0);
+        self.paint_bg(win, kx1, ky0, w - kx1, ky1 - ky0);
     }
 
     fn expose_tree(&mut self, win: u32) {
@@ -944,7 +1002,8 @@ impl Server {
     /// The pointer outside our windows: ask the window system where it is.
     pub fn refresh_global_pointer(&mut self) {
         if let Some((x, y)) = crate::platform::global_pointer() {
-            self.input.ptr = (x, y);
+            let (ox, oy) = self.screen_origin.unwrap_or((0.0, 0.0));
+            self.input.ptr = (x - ox, y - oy);
         }
     }
 
@@ -1150,6 +1209,52 @@ impl Server {
         w.y = y;
         self.configure_notify(top, true);
         self.flush();
+    }
+
+    /// Put a top level above the others (a tab brought to the front).
+    pub fn input_raise(&mut self, top: u32) {
+        let Some(root) = self.wins.get_mut(&ROOT) else { return };
+        if root.children.last() == Some(&top) || !root.children.contains(&top) {
+            return;
+        }
+        root.children.retain(|&c| c != top);
+        root.children.push(top);
+        self.repoint();
+        self.flush();
+    }
+
+    /// The window a top level is a dialog of (WM_TRANSIENT_FOR).
+    pub fn transient_for(&self, top: u32) -> Option<u32> {
+        let p = self.prop(top, ATOM_WM_TRANSIENT_FOR)?;
+        let w = g32(&p.data, 0);
+        if w != 0 && w != ROOT && self.wins.contains_key(&w) {
+            Some(self.toplevel_of(w))
+        } else {
+            None
+        }
+    }
+
+    /// WM_NORMAL_HINTS: (min, max, base, increment) sizes, each if given,
+    /// and whether the program chose its own position.
+    pub fn size_hints(&self, top: u32) -> SizeHints {
+        let mut h = SizeHints::default();
+        let Some(p) = self.prop(top, ATOM_WM_NORMAL_HINTS) else { return h };
+        let v: Vec<i32> = (0..18).map(|i| g32(&p.data, i * 4) as i32).collect();
+        let flags = v[0];
+        h.placed = flags & 5 != 0; // USPosition | PPosition
+        if flags & 16 != 0 {
+            h.min = Some((v[5].max(1), v[6].max(1)));
+        }
+        if flags & 32 != 0 && v[7] > 0 && v[8] > 0 {
+            h.max = Some((v[7], v[8]));
+        }
+        if flags & 64 != 0 && v[9] > 1 && v[10] > 1 {
+            h.inc = Some((v[9], v[10]));
+        }
+        if flags & 256 != 0 {
+            h.base = Some((v[15].max(0), v[16].max(0)));
+        }
+        h
     }
 
     pub fn input_mods(&mut self, mods: u16) {

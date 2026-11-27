@@ -7,7 +7,7 @@ use crate::net::{Msg, Notify};
 use crate::proto::*;
 use crate::server::{FeCmd, Server};
 use crate::window::Cursor;
-use crate::{handle, keymap, platform, start, Args};
+use crate::{handle, keymap, platform, start, ui, Args};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -41,34 +41,6 @@ struct App {
     emulated: Option<u8>,
     custom: HashMap<u32, CustomCursor>,
     placed: i32,
-}
-
-fn cursor_icon(glyph: u16) -> CursorIcon {
-    match glyph {
-        30 | 34 | 38 | 90 | 130 => CursorIcon::Crosshair,
-        52 => CursorIcon::Move,
-        58 => CursorIcon::Grab,
-        60 => CursorIcon::Pointer,
-        92 => CursorIcon::Help,
-        108 => CursorIcon::EwResize,
-        116 => CursorIcon::NsResize,
-        70 | 110 => CursorIcon::WResize,
-        96 | 112 => CursorIcon::EResize,
-        114 | 138 => CursorIcon::NResize,
-        16 | 106 => CursorIcon::SResize,
-        134 => CursorIcon::NwResize,
-        136 => CursorIcon::NeResize,
-        12 => CursorIcon::SwResize,
-        14 => CursorIcon::SeResize,
-        150 => CursorIcon::Wait,
-        152 => CursorIcon::Text,
-        88 => CursorIcon::NotAllowed,
-        _ => CursorIcon::Default,
-    }
-}
-
-fn mod_bits(m: ModifiersState) -> u16 {
-    (m.shift_key() as u16) | (m.control_key() as u16) << 2 | (m.alt_key() as u16) << 3 | (m.super_key() as u16) << 6
 }
 
 impl App {
@@ -214,20 +186,11 @@ impl App {
         let cid = srv.input.cursor_shown.1;
         match srv.current_cursor().as_deref() {
             None => o.w.set_cursor(CursorIcon::Default),
-            Some(Cursor::Shape(g)) => o.w.set_cursor(cursor_icon(*g)),
+            Some(Cursor::Shape(g)) => o.w.set_cursor(ui::cursor_icon(*g)),
             Some(Cursor::Image { w, h, hx, hy, rgba, scale }) => {
                 if let std::collections::hash_map::Entry::Vacant(e) = self.custom.entry(cid) {
-                    // the system wants it in points: one pixel per X pixel
-                    let s = *scale as u32;
-                    let (lw, lh) = ((w / s).max(1), (h / s).max(1));
-                    let mut small = Vec::with_capacity((lw * lh * 4) as usize);
-                    for y in 0..lh {
-                        for x in 0..lw {
-                            let i = (((y * s) * w + x * s) * 4) as usize;
-                            small.extend_from_slice(&rgba[i..i + 4]);
-                        }
-                    }
-                    if let Ok(src) = CustomCursor::from_rgba(small, lw as u16, lh as u16, (hx / s).min(lw - 1) as u16, (hy / s).min(lh - 1) as u16) {
+                    let (px, lw, lh, chx, chy) = ui::cursor_rgba(*w, *h, *hx, *hy, rgba, *scale as u32);
+                    if let Ok(src) = CustomCursor::from_rgba(px, lw, lh, chx, chy) {
                         e.insert(el.create_custom_cursor(src));
                     }
                 }
@@ -250,43 +213,7 @@ impl App {
             return;
         }
         let Ok(mut buf) = o.surf.buffer_mut() else { return };
-        let (bw, bh) = (size.width as usize, size.height as usize);
-        let r = o.w.scale_factor() / s; // window pixels per device pixel
-        if (r - 1.0).abs() < 0.01 {
-            for y in 0..bh {
-                let row = &mut buf[y * bw..(y + 1) * bw];
-                if y < ch as usize {
-                    let n = bw.min(cw as usize);
-                    row[..n].copy_from_slice(&px[y * cw as usize..y * cw as usize + n]);
-                    row[n..].fill(0);
-                } else {
-                    row.fill(0);
-                }
-            }
-        } else {
-            // another scale (a second screen): sample, averaging when smaller
-            let k = (1.0 / r).round().max(1.0) as usize;
-            for y in 0..bh {
-                for x in 0..bw {
-                    let (sx, sy) = ((x as f64 / r) as usize, (y as f64 / r) as usize);
-                    let mut acc = [0u32; 3];
-                    let mut n = 0;
-                    for dy in 0..k {
-                        for dx in 0..k {
-                            let (xx, yy) = (sx + dx, sy + dy);
-                            if xx < cw as usize && yy < ch as usize {
-                                let p = px[yy * cw as usize + xx];
-                                acc[0] += p >> 16 & 255;
-                                acc[1] += p >> 8 & 255;
-                                acc[2] += p & 255;
-                                n += 1;
-                            }
-                        }
-                    }
-                    buf[y * bw + x] = if n == 0 { 0 } else { (acc[0] / n) << 16 | (acc[1] / n) << 8 | (acc[2] / n) };
-                }
-            }
-        }
+        ui::blit(&mut buf, size.width as usize, size.height as usize, o.w.scale_factor(), &px, cw, ch, s);
         let _ = buf.present();
     }
 
@@ -327,7 +254,7 @@ impl ApplicationHandler<Msg> for App {
                     (l.width as i32, l.height as i32)
                 })
                 .unwrap_or((1920, 1080));
-            self.srv = Some(start(&self.args, scale, screen, self.notify.clone()));
+            self.srv = Some(start(&self.args, scale, screen, self.notify.clone(), true));
             self.clip = arboard::Clipboard::new().ok();
             self.poll_clipboard();
             if let Some(f) = self.stdin.take() {
@@ -396,7 +323,7 @@ impl ApplicationHandler<Msg> for App {
             WindowEvent::CursorLeft { .. } => self.srv().input_leave(top),
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
-                let b = mod_bits(self.mods);
+                let b = ui::mod_bits(self.mods);
                 self.srv().input_mods(b);
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -478,7 +405,8 @@ impl ApplicationHandler<Msg> for App {
     }
 }
 
-pub fn run(args: Args, stdin: fn(Notify)) {
+/// On Linux: a Wayland session, and nothing that could reach an X server.
+pub fn wayland_only() {
     if cfg!(all(unix, not(target_os = "macos"))) {
         let set = |v| std::env::var_os(v).is_some_and(|x| !x.is_empty());
         if !set("WAYLAND_DISPLAY") && !set("WAYLAND_SOCKET") {
@@ -490,6 +418,10 @@ pub fn run(args: Args, stdin: fn(Notify)) {
         // Done before any thread starts.
         std::env::remove_var("DISPLAY");
     }
+}
+
+pub fn run(args: Args, stdin: fn(Notify)) {
+    wayland_only();
     let el = match EventLoop::<Msg>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
