@@ -932,7 +932,8 @@ impl Server {
     }
 
     /// A window's new size. Its bit gravity says what becomes of what it
-    /// showed: Forget (the default) clears it all to the background; the
+    /// showed: Forget (the default) clears it all to the background (black
+    /// when there is none); the
     /// others keep it at that corner, edge or the middle, and the new parts
     /// get the background.
     fn resize_window(&mut self, win: u32, w: i32, h: i32) {
@@ -952,7 +953,14 @@ impl Server {
             _ => 0,
         };
         if let Some(p) = &wn.pix {
-            p.borrow_mut().resize_at(w, h, 0, dx, dy);
+            let mut p = p.borrow_mut();
+            p.resize_at(w, h, 0, dx, dy);
+            // Forget drops the contents even with no background (None),
+            // which paint_bg leaves alone: with no screen beneath to show,
+            // what was drawn at the old size would stay (xeyes' first eyes)
+            if g == 0 {
+                p.d.fill(0);
+            }
         }
         if g == 0 {
             self.paint_bg(win, 0, 0, w, h);
