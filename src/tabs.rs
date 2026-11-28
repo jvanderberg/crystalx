@@ -831,6 +831,13 @@ impl App {
     fn pointer_moved(&mut self, el: &ActiveEventLoop, x: f64, y: f64) {
         self.ptr = (x, y);
         let target = match self.pressed {
+            // the X window really under the pointer: the server's grab
+            // decides who hears of it (a menu popped up by the press does,
+            // from the same program)
+            Some(Over::X(_) | Over::XRoot) => match self.hit(x, y) {
+                Over::X(c) => Over::X(c),
+                _ => Over::XRoot,
+            },
             Some(p) => p,
             None => self.hit(x, y),
         };

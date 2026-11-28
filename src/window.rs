@@ -40,6 +40,7 @@ pub struct Win {
     pub override_redirect: bool,
     pub mapped: bool,
     pub sel: Vec<(u32, u32)>, // (client, event mask)
+    pub button_grabs: Vec<ButtonGrab>,
     pub dnp: u32,
     pub props: Vec<Prop>,
     pub cursor: u32,
@@ -70,6 +71,7 @@ impl Win {
             override_redirect: false,
             mapped: false,
             sel: Vec::new(),
+            button_grabs: Vec::new(),
             dnp: 0,
             props: Vec::new(),
             cursor: 0,
@@ -141,7 +143,30 @@ pub struct Grab {
     pub owner_events: bool,
     pub mask: u32,
     pub cursor: u32,
+    /// a press started it (by itself or through a GrabButton), so it ends
+    /// when every button is up
     pub implicit: bool,
+}
+
+/// A GrabButton: the grab that pressing `button` with `mods` held over the
+/// window starts. Toolkit menus rely on its owner_events: while the button
+/// is down, the menu that the press popped up hears of the pointer.
+#[derive(Clone)]
+pub struct ButtonGrab {
+    pub client: u32,
+    pub button: u8, // 0: any
+    pub mods: u16,  // ANY_MODIFIER: any
+    pub owner_events: bool,
+    pub mask: u32,
+    pub cursor: u32,
+}
+
+const ANY_MODIFIER: u16 = 0x8000;
+
+impl ButtonGrab {
+    fn matches(&self, button: u8, mods: u16) -> bool {
+        (self.button == 0 || self.button == button) && (self.mods == ANY_MODIFIER || self.mods == mods)
+    }
 }
 
 pub struct Input {
@@ -425,7 +450,15 @@ impl Server {
                 }
                 Ok(())
             }
-            28 | 29 | 33 | 34 | 35 => Ok(()), // passive grabs, AllowEvents
+            28 => self.grab_button(cid, rq),
+            29 => {
+                need(rq, 12)?;
+                let (button, win, mods) = (rq[1], g32(rq, 4), g16(rq, 8));
+                let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
+                w.button_grabs.retain(|g| !(g.client == cid && (button == 0 || g.button == button) && (mods == ANY_MODIFIER || g.mods == mods)));
+                Ok(())
+            }
+            33..=35 => Ok(()), // passive key grabs, AllowEvents
             30 => {
                 need(rq, 16)?;
                 if let Some(g) = self.input.grab.as_mut() {
@@ -1079,6 +1112,34 @@ impl Server {
         Ok(())
     }
 
+    fn grab_button(&mut self, cid: u32, rq: &[u8]) -> XRes {
+        need(rq, 24)?;
+        let (win, mask, cursor) = (g32(rq, 4), g16(rq, 8) as u32, g32(rq, 16));
+        let (button, mods) = (rq[20], g16(rq, 22));
+        if cursor != 0 && !self.cursors.contains_key(&cursor) {
+            return Err(err(BAD_CURSOR, cursor));
+        }
+        let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
+        // another client's grab of a combination this one includes
+        let overlaps = |g: &ButtonGrab| (g.button == 0 || button == 0 || g.button == button) && (g.mods == ANY_MODIFIER || mods == ANY_MODIFIER || g.mods == mods);
+        if w.button_grabs.iter().any(|g| g.client != cid && overlaps(g)) {
+            return Err(err(BAD_ACCESS, win));
+        }
+        w.button_grabs.retain(|g| !(g.client == cid && g.button == button && g.mods == mods));
+        w.button_grabs.push(ButtonGrab { client: cid, button, mods, owner_events: rq[1] != 0, mask, cursor });
+        Ok(())
+    }
+
+    /// The GrabButton a press of button starts: the one on the window
+    /// nearest the root, from there to the window under the pointer.
+    fn passive_grab(&self, button: u8) -> Option<Grab> {
+        let mods = self.input.mods & 0xff;
+        self.ancestors(self.input.ptr_win).into_iter().rev().find_map(|w| {
+            let g = self.wins[&w].button_grabs.iter().find(|g| g.matches(button, mods))?;
+            Some(Grab { client: g.client, win: w, owner_events: g.owner_events, mask: g.mask, cursor: g.cursor, implicit: true })
+        })
+    }
+
     // ---- focus ----
 
     /// Where keys go: the focus a client set, if it is in the top level the
@@ -1314,6 +1375,12 @@ impl Server {
         let bit = if (1..=5).contains(&button) { 0x80u16 << button } else { 0 };
         let state = self.input.mods | self.input.buttons;
         if press {
+            if self.input.grab.is_none() {
+                if let Some(g) = self.passive_grab(button) {
+                    self.input.grab = Some(g);
+                    self.update_cursor();
+                }
+            }
             let delivered = self.pointer_event(BUTTON_PRESS, button, BUTTON_PRESS_MASK, state);
             self.input.buttons |= bit;
             if self.input.grab.is_none() {

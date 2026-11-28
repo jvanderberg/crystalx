@@ -45,6 +45,29 @@ struct App {
 }
 
 impl App {
+    /// The window (and the point in it) to tell the server the pointer is
+    /// over, from where it is in top. While a button is down the system
+    /// reports the pointer to the window the press was in, wherever it
+    /// goes; the server's grab decides who hears of it, so it is told of
+    /// the top level really there: a menu the press popped up, say.
+    fn under_drag(&mut self, top: u32, x: f64, y: f64) -> (u32, f64, f64) {
+        let srv = self.srv();
+        let Some(w) = srv.wins.get(&top) else { return (top, x, y) };
+        if srv.input.buttons == 0 {
+            return (top, x, y);
+        }
+        let (rx, ry) = (w.x as f64 + x, w.y as f64 + y);
+        let over = srv.wins[&ROOT].children.iter().rev().copied().find(|t| {
+            let w = &srv.wins[t];
+            let (ww, wh) = ((w.w + 2 * w.bw) as f64, (w.h + 2 * w.bw) as f64);
+            w.mapped && rx >= w.x as f64 && ry >= w.y as f64 && rx < w.x as f64 + ww && ry < w.y as f64 + wh
+        });
+        match over.map(|t| (t, &srv.wins[&t])) {
+            Some((t, w)) => (t, rx - w.x as f64, ry - w.y as f64),
+            None => (top, x, y),
+        }
+    }
+
     fn srv(&mut self) -> &mut Server {
         self.srv.as_mut().unwrap()
     }
@@ -323,7 +346,8 @@ impl ApplicationHandler<Msg> for App {
             WindowEvent::Focused(f) => self.srv().input_focus(top, f),
             WindowEvent::CursorMoved { position, .. } => {
                 let l = position.to_logical::<f64>(sf);
-                self.srv().input_motion(top, l.x, l.y);
+                let (t, x, y) = self.under_drag(top, l.x, l.y);
+                self.srv().input_motion(t, x, y);
             }
             WindowEvent::CursorLeft { .. } => self.srv().input_leave(top),
             WindowEvent::ModifiersChanged(m) => {
