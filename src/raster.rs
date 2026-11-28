@@ -75,9 +75,12 @@ impl Pix {
     }
     pub fn fill_rect_raw(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, v: u32) {
         let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(self.pw), y1.min(self.ph));
+        if x1 <= x0 {
+            return; // (a rectangle right of the pixmap would index past its end)
+        }
         for y in y0..y1 {
             let r = (y * self.pw) as usize;
-            self.d[r + x0 as usize..r + x1.max(x0) as usize].fill(v);
+            self.d[r + x0 as usize..r + x1 as usize].fill(v);
         }
     }
 }

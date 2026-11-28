@@ -283,9 +283,12 @@ impl<'a> Canvas<'a> {
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         let (x0, y0) = (x.max(self.clip[0]), y.max(self.clip[1]));
         let (x1, y1) = ((x + w).min(self.clip[2]), (y + h).min(self.clip[3]));
+        if x1 <= x0 {
+            return;
+        }
         for yy in y0..y1 {
             let row = (yy * self.w) as usize;
-            self.d[row + x0 as usize..row + x1.max(x0) as usize].fill(color);
+            self.d[row + x0 as usize..row + x1 as usize].fill(color);
         }
     }
 
