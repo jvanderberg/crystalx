@@ -406,6 +406,7 @@ impl Server {
         self.sels.retain(|_, s| s.client != cid);
         if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
             self.input.grab = None;
+            self.thaw();
         }
     }
 

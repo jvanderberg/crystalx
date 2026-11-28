@@ -834,9 +834,10 @@ impl App {
             // the X window really under the pointer: the server's grab
             // decides who hears of it (a menu popped up by the press does,
             // from the same program)
-            Some(Over::X(_) | Over::XRoot) => match self.hit(x, y) {
+            // (off X windows, the one pressed in, as before)
+            Some(p @ (Over::X(_) | Over::XRoot)) => match self.hit(x, y) {
                 Over::X(c) => Over::X(c),
-                _ => Over::XRoot,
+                _ => p,
             },
             Some(p) => p,
             None => self.hit(x, y),
