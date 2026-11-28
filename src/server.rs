@@ -10,6 +10,7 @@ use crate::proto::*;
 use crate::raster::{Pix, PixRef};
 use crate::render::{GlyphSet, Picture};
 use crate::window::{Cursor, Input, Win};
+use crate::xkb::{Bell, XkbClient};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -27,6 +28,7 @@ pub struct Client {
     pub bigreq: bool,
     /// the display number it connected to (each terminal tab has its own)
     pub display: u32,
+    pub xkb: XkbClient,
 }
 
 #[derive(Clone)]
@@ -159,6 +161,7 @@ impl Server {
         s.wins.insert(SERVER_WIN, sw);
         s.wins.get_mut(&ROOT).unwrap().children.push(SERVER_WIN);
         s.open_default_font();
+        s.xkb_init();
         s
     }
 
@@ -176,7 +179,18 @@ impl Server {
     pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream, display: u32) {
         self.clients.insert(
             cid,
-            Client { id: cid, out: Vec::new(), tx, stream, inbuf: Vec::new(), seq: 0, setup: false, bigreq: false, display },
+            Client {
+                id: cid,
+                out: Vec::new(),
+                tx,
+                stream,
+                inbuf: Vec::new(),
+                seq: 0,
+                setup: false,
+                bigreq: false,
+                display,
+                xkb: XkbClient::default(),
+            },
         );
     }
 
@@ -387,9 +401,14 @@ impl Server {
         // its grabs first, so destroying its windows hands nothing back to it
         for w in self.wins.values_mut() {
             w.button_grabs.retain(|g| g.client != cid);
+            w.key_grabs.retain(|g| g.client != cid);
         }
         if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
             self.input.grab = None;
+        }
+        if self.input.kgrab.is_some_and(|k| k.0 == cid) {
+            self.input.kgrab = None;
+            self.input.kgrab_key = 0;
         }
         // its top-level windows first: destroying them takes their children
         let mut tops: Vec<u32> = self.wins.keys().copied().filter(|id| mine(id)).collect();
@@ -413,6 +432,9 @@ impl Server {
         if self.input.frozen.is_some() && self.input.grab.is_none() {
             self.thaw();
         }
+        if self.input.kfrozen.is_some() && self.input.kgrab.is_none() {
+            self.thaw_keys();
+        }
         self.repoint();
     }
 
@@ -433,6 +455,9 @@ impl Server {
 
     pub fn send_event(&mut self, cid: u32, ev: &[u8; 32]) {
         let Some(c) = self.clients.get_mut(&cid) else { return };
+        if ev[0] == KEY_RELEASE && self.input.repeating && c.xkb.flags & crate::xkb::DETECTABLE_AUTO_REPEAT != 0 {
+            return;
+        }
         let mut e = *ev;
         if e[0] & 0x7f != 11 {
             s16(&mut e, 2, c.seq);
@@ -513,6 +538,7 @@ impl Server {
             }
             EXT_RENDER => self.render_request(cid, rq),
             EXT_HIDPI => self.hidpi_request(cid, rq),
+            EXT_XKB => self.xkb_request(cid, rq),
             _ => Err(err(BAD_REQUEST, 0)),
         };
         if let Err(e) = r {
@@ -533,6 +559,7 @@ impl Server {
             "BIG-REQUESTS" => (1, EXT_BIGREQ, 0, 0),
             "RENDER" => (1, EXT_RENDER, 0, RENDER_FIRST_ERROR),
             "HIDPI" => (1, EXT_HIDPI, 0, 0),
+            "XKEYBOARD" => (1, EXT_XKB, XKB_FIRST_EVENT, XKB_FIRST_ERROR),
             _ => (0, 0, 0, 0),
         };
         r[8] = present;
@@ -544,7 +571,7 @@ impl Server {
     }
 
     fn list_extensions(&mut self, cid: u32) -> XRes {
-        let names = ["BIG-REQUESTS", "RENDER", "HIDPI"];
+        let names = ["BIG-REQUESTS", "RENDER", "HIDPI", "XKEYBOARD"];
         let mut r = vec![0u8; 32];
         r[1] = names.len() as u8;
         for n in names {
@@ -1058,6 +1085,8 @@ impl Server {
             }
             104 => {
                 self.fe.push(FeCmd::Bell);
+                let b = Bell { class: 0, id: 0, percent: rq[1] as i8, pitch: 0, duration: 0, name: 0, window: 0, event_only: false };
+                self.xkb_bell(b);
                 Ok(())
             }
             106 => {

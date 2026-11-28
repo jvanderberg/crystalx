@@ -20,6 +20,7 @@ mod tabs;
 mod term;
 mod ui;
 mod window;
+mod xkb;
 
 use net::{Msg, Notify};
 use server::Server;

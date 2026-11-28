@@ -179,7 +179,10 @@ pub const ID_MASK: u32 = (1 << CLIENT_SHIFT) - 1;
 pub const EXT_BIGREQ: u8 = 128;
 pub const EXT_RENDER: u8 = 129;
 pub const EXT_HIDPI: u8 = 130;
+pub const EXT_XKB: u8 = 131;
 pub const RENDER_FIRST_ERROR: u8 = 140;
+pub const XKB_FIRST_ERROR: u8 = 145;
+pub const XKB_FIRST_EVENT: u8 = 64;
 
 pub const MAX_REQ_WORDS: u32 = 65535;
 pub const MAX_BIGREQ_WORDS: u32 = 4 << 20; // 16 MB
