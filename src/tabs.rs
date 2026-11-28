@@ -1099,9 +1099,10 @@ impl App {
             Some(Kind::X(_)) => {
                 if let Some(kc) = keymap::from_winit(code) {
                     if ev.repeat && press {
-                        self.srv().input_key(kc, false);
+                        self.srv().input_key_repeat(kc);
+                    } else {
+                        self.srv().input_key(kc, press);
                     }
-                    self.srv().input_key(kc, press);
                 }
             }
             None => {}

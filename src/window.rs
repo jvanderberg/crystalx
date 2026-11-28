@@ -41,6 +41,7 @@ pub struct Win {
     pub mapped: bool,
     pub sel: Vec<(u32, u32)>, // (client, event mask)
     pub button_grabs: Vec<ButtonGrab>,
+    pub key_grabs: Vec<KeyGrab>,
     pub dnp: u32,
     pub props: Vec<Prop>,
     pub cursor: u32,
@@ -72,6 +73,7 @@ impl Win {
             mapped: false,
             sel: Vec::new(),
             button_grabs: Vec::new(),
+            key_grabs: Vec::new(),
             dnp: 0,
             props: Vec::new(),
             cursor: 0,
@@ -201,6 +203,36 @@ pub enum Held {
     Button(u32, u8, bool),
 }
 
+/// A GrabKey: the keyboard grab that pressing `key` with `mods` held, with
+/// the focus in or under the window, starts. Programs grab their shortcuts
+/// this way (Motif's menu accelerators, window managers' keys).
+#[derive(Clone)]
+pub struct KeyGrab {
+    pub client: u32,
+    pub key: u8,   // 0: any
+    pub mods: u16, // ANY_MODIFIER: any
+    /// combinations an UngrabKey took out of it, as (key, mods)
+    pub except: Vec<(u8, u16)>,
+    pub owner_events: bool,
+    /// keyboard mode synchronous: the grabber may AllowEvents(ReplayKeyboard)
+    pub sync: bool,
+}
+
+impl KeyGrab {
+    fn matches(&self, key: u8, mods: u16) -> bool {
+        covers((self.key, self.mods), key, mods) && !self.except.iter().any(|&e| covers(e, key, mods))
+    }
+}
+
+/// A key held back while a synchronous grab has the keyboard frozen, with
+/// the modifiers down then, and whether it was a held key's repeat.
+pub struct HeldKey {
+    key: u8,
+    press: bool,
+    mods: u16,
+    repeat: bool,
+}
+
 pub struct Input {
     pub ptr: (f64, f64),
     pub ptr_top: u32,
@@ -216,10 +248,19 @@ pub struct Input {
     /// the pointer is frozen (by a synchronous GrabButton) until the
     /// grabber's AllowEvents: what came meanwhile
     pub frozen: Option<Vec<Held>>,
+    /// the key whose release ends kgrab, when a GrabKey started it
+    pub kgrab_key: u8,
+    /// the key whose press a synchronous GrabKey on this window took, for
+    /// AllowEvents(ReplayKeyboard) to hand on
+    pub key_replay: Option<(u8, u32)>,
+    /// the keyboard is frozen (by a synchronous GrabKey): what came meanwhile
+    pub kfrozen: Option<Vec<HeldKey>>,
     pub focus: u32,
     pub revert: u8,
     pub key_top: u32,
     pub cursor_shown: (u32, u32),
+    /// the release being sent is a held key's repeat
+    pub repeating: bool,
 }
 
 impl Default for Input {
@@ -235,10 +276,14 @@ impl Default for Input {
             kgrab: None,
             replay: None,
             frozen: None,
+            kgrab_key: 0,
+            key_replay: None,
+            kfrozen: None,
             focus: 1,
             revert: 1,
             key_top: 0,
             cursor_shown: (0, u32::MAX),
+            repeating: false,
         }
     }
 }
@@ -499,9 +544,8 @@ impl Server {
                 w.button_grabs.retain_mut(|g| g.client != cid || ungrab((g.button, g.mods), &mut g.except, (button, mods)));
                 Ok(())
             }
-            33 | 34 => Ok(()), // passive key grabs
             35 => {
-                // the pointer's modes (Async, Sync, Replay; AsyncBoth,
+                // each device's modes (Async, Sync, Replay; AsyncBoth,
                 // SyncBoth) let it go; Sync freezes it again on the next
                 // grabbed press only
                 if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
@@ -511,6 +555,21 @@ impl Server {
                         _ => {}
                     }
                 }
+                if self.input.kgrab.is_some_and(|k| k.0 == cid) {
+                    match rq[1] {
+                        5 => self.replay_keyboard(),
+                        3 | 4 | 6 | 7 => self.thaw_keys(),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            33 => self.grab_key(cid, rq),
+            34 => {
+                need(rq, 12)?;
+                let (key, win, mods) = (rq[1], g32(rq, 4), g16(rq, 8));
+                let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
+                w.key_grabs.retain_mut(|g| g.client != cid || ungrab((g.key, g.mods), &mut g.except, (key, mods)));
                 Ok(())
             }
             30 => {
@@ -534,6 +593,11 @@ impl Server {
                     Some((c, _, _)) if c != cid => 1,
                     _ => {
                         self.input.kgrab = Some((cid, win, rq[1] != 0));
+                        self.input.kgrab_key = 0;
+                        // with the keyboard asynchronous, a frozen one goes
+                        if rq[13] == 1 {
+                            self.thaw_keys();
+                        }
                         0
                     }
                 };
@@ -545,6 +609,8 @@ impl Server {
             32 => {
                 if self.input.kgrab.is_some_and(|k| k.0 == cid) {
                     self.input.kgrab = None;
+                    self.input.kgrab_key = 0;
+                    self.thaw_keys();
                 }
                 Ok(())
             }
@@ -864,6 +930,7 @@ impl Server {
         if let Some((_, w, _)) = self.input.kgrab {
             if !self.viewable(w) {
                 self.input.kgrab = None;
+                self.input.kgrab_key = 0;
             }
         }
         let f = self.input.focus;
@@ -885,6 +952,9 @@ impl Server {
         // what a frozen grab held back, now the pointer's window is known
         if self.input.grab.is_none() && self.input.frozen.is_some() {
             self.thaw();
+        }
+        if self.input.kgrab.is_none() && self.input.kfrozen.is_some() {
+            self.thaw_keys();
         }
     }
 
@@ -1202,6 +1272,89 @@ impl Server {
         Ok(())
     }
 
+    fn grab_key(&mut self, cid: u32, rq: &[u8]) -> XRes {
+        need(rq, 16)?;
+        let (win, mods, key) = (g32(rq, 4), g16(rq, 8), rq[10]);
+        if key != 0 && key < 8 {
+            return Err(err(BAD_VALUE, key as u32));
+        }
+        if mods != ANY_MODIFIER && mods & !0xff != 0 {
+            return Err(err(BAD_VALUE, mods as u32));
+        }
+        let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
+        let overlaps = |g: &KeyGrab| {
+            (g.key == 0 || key == 0 || g.key == key)
+                && (g.mods == ANY_MODIFIER || mods == ANY_MODIFIER || g.mods == mods)
+                && !g.except.iter().any(|&e| covers(e, key, mods))
+        };
+        if w.key_grabs.iter().any(|g| g.client != cid && overlaps(g)) {
+            return Err(err(BAD_ACCESS, win));
+        }
+        // the newest first, as Xorg keeps them
+        w.key_grabs.retain(|g| !(g.client == cid && g.key == key && g.mods == mods));
+        let sync = rq[12] == 0;
+        w.key_grabs.insert(0, KeyGrab { client: cid, key, mods, except: Vec::new(), owner_events: rq[1] != 0, sync });
+        Ok(())
+    }
+
+    /// The GrabKey a press of key starts: the one on the window nearest the
+    /// root, from there to the focus window (and on to the window under the
+    /// pointer, if that is inside the focus), below `under` if given:
+    /// (client, window, owner events), and whether its keyboard mode is
+    /// synchronous.
+    fn passive_key_grab(&self, key: u8, under: Option<u32>) -> Option<((u32, u32, bool), bool)> {
+        let f = self.focus_window();
+        if f == 0 {
+            return None;
+        }
+        let mods = self.input.mods & 0xff;
+        let end = if self.is_inferior_or_self(self.input.ptr_win, f) { self.input.ptr_win } else { f };
+        let mut path = self.ancestors(end);
+        path.reverse();
+        if let Some(i) = under.and_then(|u| path.iter().position(|&w| w == u)) {
+            path.drain(..=i);
+        }
+        path.into_iter().find_map(|w| {
+            let g = self.wins[&w].key_grabs.iter().find(|g| g.matches(key, mods))?;
+            Some(((g.client, w, g.owner_events), g.sync))
+        })
+    }
+
+    /// AllowEvents(ReplayKeyboard): the press a synchronous GrabKey took
+    /// goes on as if that grab (and any above it) weren't there; then what
+    /// was held back.
+    fn replay_keyboard(&mut self) {
+        let Some((key, win)) = self.input.key_replay.take() else { return self.thaw_keys() };
+        if !self.input.kgrab.is_some_and(|k| k.1 == win) {
+            return self.thaw_keys();
+        }
+        self.input.kgrab = None;
+        self.input.kgrab_key = 0;
+        // (the replayed press may freeze the keyboard again, for another grab)
+        let held = self.input.kfrozen.take();
+        self.key_event(key, true, Some(win));
+        self.release_held_keys(held);
+        self.flush();
+    }
+
+    /// Let the keyboard go, and handle what was held back (until a grab
+    /// freezes it again), each with the modifiers it came with.
+    pub fn thaw_keys(&mut self) {
+        self.input.key_replay = None;
+        let held = self.input.kfrozen.take();
+        self.release_held_keys(held);
+    }
+
+    fn release_held_keys(&mut self, held: Option<Vec<HeldKey>>) {
+        let (mods, repeating) = (self.input.mods, self.input.repeating);
+        for k in held.unwrap_or_default() {
+            self.input.mods = k.mods;
+            self.input.repeating = k.repeat;
+            self.input_key(k.key, k.press);
+        }
+        (self.input.mods, self.input.repeating) = (mods, repeating);
+    }
+
     /// The GrabButton a press of button starts: the one on the window
     /// nearest the root, from there to the window under the pointer
     /// (below `under`, if given), and whether its pointer mode is
@@ -1338,8 +1491,14 @@ impl Server {
             self.input.key_top = top;
         } else if self.input.key_top == top {
             self.input.key_top = 0;
-            // keys still down won't come up here: forget them
+            // keys still down won't come up here: forget them, and a grab
+            // one of them started
             self.input.keys = [0; 32];
+            if self.input.kgrab_key != 0 {
+                self.input.kgrab = None;
+                self.input.kgrab_key = 0;
+                self.thaw_keys();
+            }
         }
         let new = self.focus_window();
         if old != new {
@@ -1471,7 +1630,11 @@ impl Server {
     }
 
     pub fn input_mods(&mut self, mods: u16) {
+        let old = self.input.mods;
         self.input.mods = mods;
+        if old != mods {
+            self.xkb_mods_changed(old);
+        }
     }
 
     /// The deepest window at (x, y) inside win.
@@ -1540,23 +1703,54 @@ impl Server {
         self.flush();
     }
 
+    /// A held key repeating: a release, then a press (the release isn't
+    /// sent to clients that asked XKB for detectable auto-repeat).
+    pub fn input_key_repeat(&mut self, keycode: u8) {
+        self.input.repeating = true;
+        self.input_key(keycode, false);
+        self.input.repeating = false;
+        self.input_key(keycode, true);
+    }
+
     pub fn input_key(&mut self, keycode: u8, press: bool) {
+        if let Some(q) = self.input.kfrozen.as_mut() {
+            q.push(HeldKey { key: keycode, press, mods: self.input.mods, repeat: self.input.repeating });
+            return;
+        }
         let (byte, bit) = (keycode as usize / 8, 1u8 << (keycode % 8));
         if press {
             self.input.keys[byte] |= bit;
         } else {
             self.input.keys[byte] &= !bit;
         }
+        self.key_event(keycode, press, None);
+    }
+
+    /// A key going down or up: to the grab it starts (a GrabKey's, below
+    /// `under` if given), or the one there is, or the focus.
+    fn key_event(&mut self, keycode: u8, press: bool, under: Option<u32>) {
         let state = self.input.mods | self.input.buttons;
         let code = if press { KEY_PRESS } else { KEY_RELEASE };
         let mask = if press { KEY_PRESS_MASK } else { KEY_RELEASE_MASK };
-        if let Some((c, w, owner)) = self.input.kgrab {
-            if owner && self.propagate(self.input.ptr_win, mask, Some(c), 0, code, keycode, state).is_some() {
-                self.flush();
-                return;
+        if press && self.input.kgrab.is_none() {
+            if let Some((g, sync)) = self.passive_key_grab(keycode, under) {
+                self.input.kgrab = Some(g);
+                self.input.kgrab_key = keycode;
+                if sync {
+                    self.input.key_replay = Some((keycode, g.1));
+                    self.input.kfrozen = Some(Vec::new());
+                }
             }
-            let ev = self.input_event(code, keycode, w, 0, state);
-            self.send_event(c, &ev);
+        }
+        if let Some((c, w, owner)) = self.input.kgrab {
+            if !(owner && self.propagate(self.input.ptr_win, mask, Some(c), 0, code, keycode, state).is_some()) {
+                let ev = self.input_event(code, keycode, w, 0, state);
+                self.send_event(c, &ev);
+            }
+            if !press && self.input.kgrab_key == keycode {
+                self.input.kgrab = None;
+                self.input.kgrab_key = 0;
+            }
             self.flush();
             return;
         }

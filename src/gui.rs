@@ -425,10 +425,10 @@ impl ApplicationHandler<Msg> for App {
                 }
                 if let Some(kc) = keymap::from_winit(code) {
                     if event.repeat && press {
-                        // X's auto-repeat: a release, then a press
-                        self.srv().input_key(kc, false);
+                        self.srv().input_key_repeat(kc);
+                    } else {
+                        self.srv().input_key(kc, press);
                     }
-                    self.srv().input_key(kc, press);
                 }
             }
             _ => {}
