@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! What the window-system crate doesn't offer: where the pointer is when it
-//! isn't over one of our windows (QueryPointer; xeyes follows it anywhere).
+//! isn't over one of our windows (QueryPointer; xeyes follows it anywhere),
+//! the alert sound, and fonts to draw what the built-in faces can't.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -111,5 +112,37 @@ pub fn beep() {
         }
         // SAFETY: NSBeep takes nothing and plays the alert sound.
         unsafe { NSBeep() }
+    }
+}
+
+/// Fonts of the system's to draw a character the built-in faces don't
+/// have: file, and face in it, best first. Some may not have c either.
+#[cfg(target_os = "macos")]
+pub fn fonts_with(_c: char) -> Vec<(std::path::PathBuf, u32)> {
+    // all part of macOS: Japanese and Chinese, symbols, and most of the
+    // rest of Unicode's first plane (Korean among it)
+    [
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ]
+    .into_iter()
+    .map(|f| (f.into(), 0))
+    .collect()
+}
+
+/// Fonts of the system's to draw a character the built-in faces don't
+/// have: file, and face in it, best first. Some may not have c either.
+#[cfg(not(target_os = "macos"))]
+pub fn fonts_with(c: char) -> Vec<(std::path::PathBuf, u32)> {
+    // fontconfig's choice of a monospace font with c, if it is installed
+    let pattern = format!("monospace:charset={:x}", c as u32);
+    let out = std::process::Command::new("fc-match").args(["--format=%{file}\n%{index}\n", &pattern]).output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    match (lines.next(), lines.next().and_then(|i| i.parse().ok())) {
+        (Some(file), Some(index)) if out.status.success() && !file.is_empty() => vec![(file.into(), index)],
+        _ => Vec::new(),
     }
 }
