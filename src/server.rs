@@ -394,6 +394,7 @@ impl Server {
         }
         for w in self.wins.values_mut() {
             w.sel.retain(|(c, _)| *c != cid);
+            w.button_grabs.retain(|g| g.client != cid);
         }
         self.pixmaps.retain(|id, _| !mine(id));
         self.gcs.retain(|id, _| !mine(id));
