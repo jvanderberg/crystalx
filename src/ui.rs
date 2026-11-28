@@ -48,23 +48,41 @@ pub struct Kit {
     cache: RefCell<HashMap<(usize, u32, char), Rc<Glyph>>>,
 }
 
-/// A font file of the system's, and which face in it (empty if unreadable).
+/// A font file of the system's, and which face in it (no data if
+/// unreadable). It is mapped, not read: the pages the glyphs drawn come
+/// from are all of it that is ever in memory.
 struct SystemFont {
     file: (PathBuf, u32),
-    data: Vec<u8>,
+    data: Option<memmap2::Mmap>,
 }
 
 impl SystemFont {
+    fn open(file: (PathBuf, u32)) -> SystemFont {
+        let f = std::fs::File::open(&file.0);
+        // SAFETY: a font of the system's, which nothing writes while it's
+        // in use; a mapping that went away would only fault on a read
+        let data = f.ok().and_then(|f| unsafe { memmap2::Mmap::map(&f) }.ok());
+        SystemFont { file, data }
+    }
+
     fn face(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(&self.data, self.file.1).ok()
+        ttf_parser::Face::parse(self.data.as_deref()?, self.file.1).ok()
     }
 
     fn glyph_of(face: &ttf_parser::Face, c: char) -> Option<ttf_parser::GlyphId> {
         face.glyph_index(c).filter(|g| g.0 != 0)
     }
 
+    /// Whether it has c, drawn from an outline (not a bitmap, as colour
+    /// emoji are).
     fn has(&self, c: char) -> bool {
-        self.face().is_some_and(|f| SystemFont::glyph_of(&f, c).is_some())
+        self.face().is_some_and(|f| (f.tables().glyf.is_some() || f.tables().cff.is_some()) && SystemFont::glyph_of(&f, c).is_some())
+    }
+
+    fn advance(&self, px: f32, c: char) -> f32 {
+        let Some(face) = self.face() else { return 0.0 };
+        let adv = SystemFont::glyph_of(&face, c).and_then(|id| face.glyph_hor_advance(id));
+        adv.unwrap_or(0) as f32 * px / face.units_per_em() as f32
     }
 
     fn glyph(&self, px: f32, c: char) -> Glyph {
@@ -189,8 +207,7 @@ impl Kit {
             if self.system.borrow().iter().any(|f| f.file == file) {
                 continue;
             }
-            let data = std::fs::read(&file.0).unwrap_or_default();
-            let font = SystemFont { file, data };
+            let font = SystemFont::open(file);
             let has = font.has(c);
             let mut system = self.system.borrow_mut();
             system.push(font);
@@ -217,8 +234,15 @@ impl Kit {
         g
     }
 
+    /// How far c moves the pen (without drawing it).
     pub fn advance(&self, face: usize, px: f32, c: char) -> f32 {
-        self.face_for(face, c).map_or(0.0, |f| self.glyph(f, px, c).adv)
+        match self.face_for(face, c) {
+            Some(f) => match self.faces.get(f) {
+                Some(font) => font.metrics(c, px).advance_width,
+                None => self.system.borrow()[f - self.faces.len()].advance(px, c),
+            },
+            None => 0.0,
+        }
     }
 
     /// (ascent, descent) in pixels, descent positive.
