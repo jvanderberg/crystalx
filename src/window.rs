@@ -859,7 +859,6 @@ impl Server {
         if let Some(g) = &self.input.grab {
             if !self.viewable(g.win) || self.is_inferior_or_self(g.win, win) {
                 self.input.grab = None;
-                self.thaw();
             }
         }
         if let Some((_, w, _)) = self.input.kgrab {
@@ -883,6 +882,10 @@ impl Server {
             };
         }
         self.repoint();
+        // what a frozen grab held back, now the pointer's window is known
+        if self.input.grab.is_none() && self.input.frozen.is_some() {
+            self.thaw();
+        }
     }
 
     pub fn destroy_window(&mut self, win: u32) {
@@ -1159,6 +1162,10 @@ impl Server {
         } else {
             self.input.grab = Some(Grab { client: cid, win, owner_events: rq[1] != 0, mask, cursor, implicit: false });
             self.update_cursor();
+            // a grab with the pointer asynchronous lets a frozen one go
+            if rq[10] == 1 {
+                self.thaw();
+            }
             0
         };
         let mut r = vec![0u8; 32];
@@ -1174,9 +1181,17 @@ impl Server {
         if cursor != 0 && !self.cursors.contains_key(&cursor) {
             return Err(err(BAD_CURSOR, cursor));
         }
+        if mods != ANY_MODIFIER && mods & !0xff != 0 {
+            return Err(err(BAD_VALUE, mods as u32));
+        }
         let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
-        // another client's grab of a combination this one includes
-        let overlaps = |g: &ButtonGrab| (g.button == 0 || button == 0 || g.button == button) && (g.mods == ANY_MODIFIER || mods == ANY_MODIFIER || g.mods == mods);
+        // another client's grab of a combination this one includes (and
+        // hasn't let go of)
+        let overlaps = |g: &ButtonGrab| {
+            (g.button == 0 || button == 0 || g.button == button)
+                && (g.mods == ANY_MODIFIER || mods == ANY_MODIFIER || g.mods == mods)
+                && !g.except.iter().any(|&e| covers(e, button, mods))
+        };
         if w.button_grabs.iter().any(|g| g.client != cid && overlaps(g)) {
             return Err(err(BAD_ACCESS, win));
         }
@@ -1243,7 +1258,7 @@ impl Server {
             return self.thaw();
         }
         self.input.grab = None;
-        let bit = 0x80u16 << button;
+        let bit = if (1..=5).contains(&button) { 0x80u16 << button } else { 0 };
         let state = self.input.mods | (self.input.buttons & !bit);
         let held = std::mem::take(&mut self.input.frozen);
         self.press(button, state, Some(win));
@@ -1558,6 +1573,20 @@ impl Server {
     /// Work out which window the pointer is in, and send crossing events and
     /// a new cursor if that changed.
     pub fn repoint(&mut self) {
+        // while a button is down, a menu (an override-redirect top level)
+        // under the pointer has it, though the pointer hasn't moved since
+        // it popped up
+        if self.input.buttons != 0 {
+            let (px, py) = self.input.ptr;
+            let menu = self.wins[&ROOT].children.iter().rev().copied().find(|t| {
+                let w = &self.wins[t];
+                let (x0, y0) = (w.x as f64, w.y as f64);
+                w.mapped && w.override_redirect && px >= x0 && py >= y0 && px < x0 + (w.w + 2 * w.bw) as f64 && py < y0 + (w.h + 2 * w.bw) as f64
+            });
+            if let Some(m) = menu {
+                self.input.ptr_top = m;
+            }
+        }
         let new = if self.input.ptr_top != 0 && self.viewable(self.input.ptr_top) {
             let t = &self.wins[&self.input.ptr_top];
             let (x, y) = (self.input.ptr.0 - t.x as f64, self.input.ptr.1 - t.y as f64);
