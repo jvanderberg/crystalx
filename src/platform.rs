@@ -50,12 +50,54 @@ mod imp {
             Some((p.x, p.y))
         }
     }
+    pub use super::objc::srgb_window;
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
     pub fn global_pointer() -> Option<(f64, f64)> {
         None
+    }
+    pub fn srgb_window(_w: &winit::window::Window) {}
+}
+
+/// Mark the window's pixels as sRGB, what X programs mean by a colour, so
+/// that the system puts them on the screen as they are, with no colour
+/// conversion of each frame on the CPU.
+pub fn srgb_window(w: &winit::window::Window) {
+    imp::srgb_window(w)
+}
+
+#[cfg(target_os = "macos")]
+mod objc {
+    use std::ffi::{c_char, c_void};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    type Id = *mut c_void;
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Id;
+        fn objc_msgSend();
+    }
+
+    pub fn srgb_window(w: &winit::window::Window) {
+        let Ok(h) = w.window_handle() else { return };
+        let RawWindowHandle::AppKit(a) = h.as_raw() else { return };
+        // SAFETY: objc_msgSend is called through the exact types of the
+        // methods it sends: -[NSView window], +[NSColorSpace
+        // sRGBColorSpace] (each returning an object) and -[NSWindow
+        // setColorSpace:] (taking one); a nil window or colour space is
+        // checked before use.
+        unsafe {
+            let send0: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let send1: unsafe extern "C" fn(Id, Id, Id) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let win = send0(a.ns_view.as_ptr(), sel_registerName(c"window".as_ptr()));
+            let cs = send0(objc_getClass(c"NSColorSpace".as_ptr()), sel_registerName(c"sRGBColorSpace".as_ptr()));
+            if !win.is_null() && !cs.is_null() {
+                send1(win, sel_registerName(c"setColorSpace:".as_ptr()), cs);
+            }
+        }
     }
 }
 
