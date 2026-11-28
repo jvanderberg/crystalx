@@ -115,6 +115,7 @@ struct App {
     next_poll: Instant,
     custom: HashMap<u32, CustomCursor>,
     icon: CursorIcon,
+    last_present: Instant,
 }
 
 fn group_color(g: u64) -> u32 {
@@ -575,7 +576,11 @@ impl App {
         }
         let dirty: Vec<u32> = self.srv().dirty.drain().collect();
         if dirty.iter().any(|&d| self.shown(d)) {
-            self.redraw();
+            if self.last_present.elapsed() >= ui::FRAME {
+                self.present();
+            } else {
+                self.redraw();
+            }
         }
         self.srv().flush();
     }
@@ -687,7 +692,7 @@ impl App {
         let Some(w) = srv.wins.get(&top) else { return };
         let s = srv.scale;
         let (x0, y0) = (w.x * s, w.y * s);
-        let Some((pw, ph, px)) = srv.compose(top) else { return };
+        let Some((pw, ph)) = srv.top_size(top) else { return };
         if frame {
             // a dialog: a thin edge and a shadow, so it stands off the window
             for k in 1..=(3 * s) {
@@ -705,19 +710,8 @@ impl App {
                 }
             }
         }
-        let cx0 = x0.max(cv.clip[0]);
-        let cx1 = (x0 + pw).min(cv.clip[2]);
-        if cx1 <= cx0 {
-            return;
-        }
-        for yy in y0.max(cv.clip[1])..(y0 + ph).min(cv.clip[3]) {
-            let src = ((yy - y0) * pw + (cx0 - x0)) as usize;
-            let dst = (yy * cv.w + cx0) as usize;
-            let n = (cx1 - cx0) as usize;
-            for k in 0..n {
-                cv.d[dst + k] = px[src + k] & 0xffffff;
-            }
-        }
+        let cw = cv.w;
+        srv.compose_into(top, cv.d, cw, x0, y0, cv.clip);
     }
 
     /// The whole window into self.frame, at the server's scale.
@@ -739,7 +733,13 @@ impl App {
                     t.render(&self.kit, &mut cv, pad, top + pad, self.cell, self.focused);
                 }
                 Some((Kind::X(w), id)) => {
-                    cv.fill(0, top, fw, fh - top, X_BG);
+                    // the background only around the window, which covers the rest
+                    let hole = self.srv.as_ref().and_then(|srv| {
+                        let x = srv.wins.get(w)?;
+                        let (pw, ph) = srv.top_size(*w)?;
+                        Some([x.x * s, x.y * s, x.x * s + pw, x.y * s + ph])
+                    });
+                    cv.fill_around([0, top, fw, fh], hole, X_BG);
                     self.draw_x(&mut cv, *w, false);
                     for &(d, tab) in &self.dialogs {
                         if tab == id {
@@ -764,6 +764,7 @@ impl App {
     }
 
     fn present(&mut self) {
+        self.last_present = Instant::now();
         self.draw();
         let (Some(win), Some(surf)) = (&self.win, self.surf.as_mut()) else { return };
         let size = win.inner_size();
@@ -1234,6 +1235,7 @@ impl ApplicationHandler<Msg> for App {
                 return;
             }
         };
+        crate::platform::srgb_window(&win);
         self.surf = softbuffer::Surface::new(&ctx, win.clone()).ok();
         self.ctx = Some(ctx);
         self.win = Some(win);
@@ -1403,6 +1405,7 @@ pub fn run(args: Args, stdin: fn(Notify)) {
         next_poll: Instant::now() + Duration::from_millis(500),
         custom: HashMap::new(),
         icon: CursorIcon::Default,
+        last_present: Instant::now(),
     };
     if let Err(e) = el.run_app(&mut app) {
         eprintln!("crystalx: {e}");

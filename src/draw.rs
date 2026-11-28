@@ -380,7 +380,19 @@ impl Server {
         };
         let (x0, y0) = ((sx * s).max(0), (sy * s).max(0));
         let (x1, y1) = (((sx + w) * s).min(spw), ((sy + h) * s).min(sph));
-        if x0 < x1 && y0 < y1 {
+        let dummy = Rc::ptr_eq(&sp, &self.dummy) || Rc::ptr_eq(&dp, &self.dummy);
+        let plain = !plane && !dummy && gc.func == 3 && matches!(gc.clip, GcClip::None) && {
+            let dm = depth_mask(dp.borrow().depth);
+            gc.pm & dm == dm
+        };
+        if plain && x0 < x1 && y0 < y1 {
+            // a plain copy (what scrolling and double buffering are): row by
+            // row, with no snapshot of the source
+            copy_rows(&sp, &dp, [x0, y0, x1, y1], (dx * s - sx * s, dy * s - sy * s));
+            if let Some(win) = dwin {
+                self.damage(win);
+            }
+        } else if x0 < x1 && y0 < y1 {
             let (ox, oy) = (dx * s - sx * s, dy * s - sy * s);
             let mut paint = self.paint_of(&gc);
             paint.src = if plane {
@@ -728,6 +740,48 @@ impl Server {
         drop(p);
         self.reply(cid, r);
         Ok(())
+    }
+}
+
+/// Copy the device pixels r (x0, y0, x1, y1) of src to dst, moved by
+/// (ox, oy), clipped to dst; src and dst may be the same buffer.
+fn copy_rows(src: &PixRef, dst: &PixRef, r: [i32; 4], (ox, oy): (i32, i32)) {
+    let [x0, y0, x1, y1] = r;
+    let same = Rc::ptr_eq(src, dst);
+    let (dpw, dph) = {
+        let d = dst.borrow();
+        (d.pw, d.ph)
+    };
+    // clip to the destination, in source coordinates
+    let (x0, x1) = (x0.max(-ox), x1.min(dpw - ox));
+    let (y0, y1) = (y0.max(-oy), y1.min(dph - oy));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let n = (x1 - x0) as usize;
+    if same {
+        let mut p = dst.borrow_mut();
+        let pw = p.pw;
+        let mut row = |y: i32| {
+            let s = (y * pw + x0) as usize;
+            let d = ((y + oy) * pw + x0 + ox) as usize;
+            p.d.copy_within(s..s + n, d);
+        };
+        // moving down, the rows below are written first, before they are read
+        if oy > 0 {
+            (y0..y1).rev().for_each(&mut row);
+        } else {
+            (y0..y1).for_each(&mut row);
+        }
+    } else {
+        let s = src.borrow();
+        let mut d = dst.borrow_mut();
+        let (spw, dpw) = (s.pw, d.pw);
+        for y in y0..y1 {
+            let a = (y * spw + x0) as usize;
+            let b = ((y + oy) * dpw + x0 + ox) as usize;
+            d.d[b..b + n].copy_from_slice(&s.d[a..a + n]);
+        }
     }
 }
 

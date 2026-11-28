@@ -18,6 +18,11 @@ pub const MONO: usize = 4;
 /// counts 10 points as a line, and XQuartz sends a click a line.
 pub const WHEEL_STEP: f64 = 10.0;
 
+/// While drawing keeps coming in, a window is put on the screen this often:
+/// the system's redraw waits until the app goes idle, which a busy client
+/// can hold off.
+pub const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+
 pub struct Glyph {
     pub xmin: i32,
     pub ymin: i32,
@@ -130,6 +135,22 @@ impl<'a> Canvas<'a> {
             self.blend(x + inset, y + yy, color, a);
             self.blend(x + w - inset - 1, y + yy, color, a);
         }
+    }
+
+    /// Fill area (x0, y0, x1, y1) except the part hole covers.
+    pub fn fill_around(&mut self, area: [i32; 4], hole: Option<[i32; 4]>, color: u32) {
+        let [x0, y0, x1, y1] = area;
+        let Some(h) = hole else {
+            return self.fill(x0, y0, x1 - x0, y1 - y0, color);
+        };
+        let (hx0, hy0, hx1, hy1) = (h[0].clamp(x0, x1), h[1].clamp(y0, y1), h[2].clamp(x0, x1), h[3].clamp(y0, y1));
+        if hx0 >= hx1 || hy0 >= hy1 {
+            return self.fill(x0, y0, x1 - x0, y1 - y0, color);
+        }
+        self.fill(x0, y0, x1 - x0, hy0 - y0, color);
+        self.fill(x0, hy1, x1 - x0, y1 - hy1, color);
+        self.fill(x0, hy0, hx0 - x0, hy1 - hy0, color);
+        self.fill(hx1, hy0, x1 - hx1, hy1 - hy0, color);
     }
 
     pub fn blend(&mut self, x: i32, y: i32, color: u32, a: u32) {

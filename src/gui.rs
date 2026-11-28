@@ -23,6 +23,7 @@ use winit::window::{CursorIcon, CustomCursor, Window, WindowAttributes, WindowId
 struct OsWin {
     w: Rc<Window>,
     surf: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
+    last_present: Instant,
 }
 
 struct App {
@@ -93,8 +94,10 @@ impl App {
         }
         let dirty: Vec<u32> = self.srv().dirty.drain().collect();
         for d in dirty {
-            if let Some(o) = self.wins.get(&d) {
-                o.w.request_redraw();
+            match self.wins.get(&d) {
+                Some(o) if o.last_present.elapsed() >= ui::FRAME => self.redraw(d),
+                Some(o) => o.w.request_redraw(),
+                None => {}
             }
         }
         self.srv().flush();
@@ -131,6 +134,7 @@ impl App {
                 return;
             }
         };
+        platform::srgb_window(&w);
         let surf = match softbuffer::Surface::new(self.ctx.as_ref().unwrap(), w.clone()) {
             Ok(s) => s,
             Err(e) => {
@@ -139,7 +143,7 @@ impl App {
             }
         };
         self.ids.insert(w.id(), id);
-        self.wins.insert(id, OsWin { w: w.clone(), surf });
+        self.wins.insert(id, OsWin { w: w.clone(), surf, last_present: Instant::now() });
         self.hints(id);
         if let Ok(p) = w.inner_position() {
             let l = p.to_logical::<f64>(w.scale_factor());
@@ -207,6 +211,7 @@ impl App {
         let s = srv.scale as f64;
         let Some((cw, ch, px)) = srv.compose(id) else { return };
         let Some(o) = self.wins.get_mut(&id) else { return };
+        o.last_present = Instant::now();
         let size = o.w.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if o.surf.resize(w, h).is_err() {

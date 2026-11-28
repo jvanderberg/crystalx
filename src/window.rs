@@ -1601,13 +1601,36 @@ impl Server {
 
     /// The top level with its children laid over it, at device resolution.
     pub fn compose(&self, top: u32) -> Option<(i32, i32, Vec<u32>)> {
-        let w = self.wins.get(&top)?;
-        let pix = w.pix.as_ref()?.borrow();
-        let (pw, ph) = (pix.pw, pix.ph);
-        let mut out = pix.d.clone();
-        drop(pix);
-        self.compose_children(top, &mut out, pw, ph, 0, 0, [0, 0, pw, ph]);
+        let (pw, ph) = self.top_size(top)?;
+        let mut out = vec![0; (pw * ph) as usize];
+        self.compose_into(top, &mut out, pw, 0, 0, [0, 0, pw, ph]);
         Some((pw, ph, out))
+    }
+
+    /// A top level's size in device pixels.
+    pub fn top_size(&self, top: u32) -> Option<(i32, i32)> {
+        let p = self.wins.get(&top)?.pix.as_ref()?.borrow();
+        Some((p.pw, p.ph))
+    }
+
+    /// Lay the top level and its children into out (ow pixels a row) with
+    /// its top left at (ox, oy), inside clip (x0, y0, x1, y1 of out).
+    pub fn compose_into(&self, top: u32, out: &mut [u32], ow: i32, ox: i32, oy: i32, clip: [i32; 4]) {
+        let Some(w) = self.wins.get(&top) else { return };
+        let Some(pix) = w.pix.as_ref() else { return };
+        let p = pix.borrow();
+        let c = isect([ox, oy, ox + p.pw, oy + p.ph], clip);
+        if c[0] >= c[2] || c[1] >= c[3] {
+            return;
+        }
+        let n = (c[2] - c[0]) as usize;
+        for y in c[1]..c[3] {
+            let s = ((y - oy) * p.pw + (c[0] - ox)) as usize;
+            let d = (y * ow + c[0]) as usize;
+            out[d..d + n].copy_from_slice(&p.d[s..s + n]);
+        }
+        drop(p);
+        self.compose_children(top, out, ow, 0, ox, oy, c);
     }
 
     #[allow(clippy::too_many_arguments)]
