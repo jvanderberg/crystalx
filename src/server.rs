@@ -384,6 +384,13 @@ impl Server {
             eprintln!("crystalx: client {} gone", cid);
         }
         let mine = |id: &u32| *id >> CLIENT_SHIFT == cid;
+        // its grabs first, so destroying its windows hands nothing back to it
+        for w in self.wins.values_mut() {
+            w.button_grabs.retain(|g| g.client != cid);
+        }
+        if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
+            self.input.grab = None;
+        }
         // its top-level windows first: destroying them takes their children
         let mut tops: Vec<u32> = self.wins.keys().copied().filter(|id| mine(id)).collect();
         tops.sort();
@@ -394,7 +401,6 @@ impl Server {
         }
         for w in self.wins.values_mut() {
             w.sel.retain(|(c, _)| *c != cid);
-            w.button_grabs.retain(|g| g.client != cid);
         }
         self.pixmaps.retain(|id, _| !mine(id));
         self.gcs.retain(|id, _| !mine(id));
@@ -404,10 +410,10 @@ impl Server {
         self.pictures.retain(|id, _| !mine(id));
         self.glyphsets.retain(|id, _| !mine(id));
         self.sels.retain(|_, s| s.client != cid);
-        if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
-            self.input.grab = None;
+        if self.input.frozen.is_some() && self.input.grab.is_none() {
             self.thaw();
         }
+        self.repoint();
     }
 
     // ---- replies, events, errors ----

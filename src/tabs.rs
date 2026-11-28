@@ -107,6 +107,8 @@ struct App {
     ptr: (f64, f64),
     over: Over,
     pressed: Option<Over>,
+    /// how many buttons are down: pressed holds until the last comes up
+    down: u32,
     hover_bar: BarHit,
     scroll: (f64, f64),
     emulated: Option<u8>,
@@ -938,11 +940,16 @@ impl App {
             }
         }
         let (x, y) = self.ptr;
-        let target = if press { self.over } else { self.pressed.unwrap_or(self.over) };
+        // a press with another button down goes where that one did
+        let target = self.pressed.unwrap_or(self.over);
         if press {
+            self.down += 1;
             self.pressed = Some(target);
         } else {
-            self.pressed = None;
+            self.down = self.down.saturating_sub(1);
+            if self.down == 0 {
+                self.pressed = None;
+            }
         }
         match target {
             Over::X(t) => {
@@ -1405,6 +1412,7 @@ pub fn run(args: Args, stdin: fn(Notify)) {
         ptr: (0.0, 0.0),
         over: Over::Nothing,
         pressed: None,
+        down: 0,
         hover_bar: BarHit::Nothing,
         scroll: (0.0, 0.0),
         emulated: None,
