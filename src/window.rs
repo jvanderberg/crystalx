@@ -156,17 +156,49 @@ pub struct ButtonGrab {
     pub client: u32,
     pub button: u8, // 0: any
     pub mods: u16,  // ANY_MODIFIER: any
+    /// combinations an UngrabButton took out of it, as (button, mods)
+    pub except: Vec<(u8, u16)>,
     pub owner_events: bool,
+    /// pointer mode synchronous: the grabber may AllowEvents(ReplayPointer)
+    pub sync: bool,
     pub mask: u32,
     pub cursor: u32,
 }
 
 const ANY_MODIFIER: u16 = 0x8000;
 
+/// Whether a (button or key, modifiers) pattern, 0 and ANY_MODIFIER being
+/// any, takes in (detail, mods).
+fn covers(pattern: (u8, u16), detail: u8, mods: u16) -> bool {
+    (pattern.0 == 0 || pattern.0 == detail) && (pattern.1 == ANY_MODIFIER || pattern.1 == mods)
+}
+
 impl ButtonGrab {
     fn matches(&self, button: u8, mods: u16) -> bool {
-        (self.button == 0 || self.button == button) && (self.mods == ANY_MODIFIER || self.mods == mods)
+        covers((self.button, self.mods), button, mods) && !self.except.iter().any(|&e| covers(e, button, mods))
     }
+}
+
+/// UngrabButton or UngrabKey of `pattern` from one of a client's grabs
+/// (detail, mods, its exceptions): whether the grab is left at all. A grab
+/// wider than what is let go keeps the rest, as Xorg does.
+fn ungrab(grab: (u8, u16), except: &mut Vec<(u8, u16)>, pattern: (u8, u16)) -> bool {
+    let overlaps = (grab.0 == 0 || pattern.0 == 0 || grab.0 == pattern.0) && (grab.1 == ANY_MODIFIER || pattern.1 == ANY_MODIFIER || grab.1 == pattern.1);
+    if !overlaps {
+        return true;
+    }
+    if covers(pattern, grab.0, grab.1) {
+        return false;
+    }
+    except.push(pattern);
+    true
+}
+
+/// Pointer input held back while a synchronous grab has the pointer frozen.
+#[derive(Clone, Copy)]
+pub enum Held {
+    Motion(u32, f64, f64),
+    Button(u32, u8, bool),
 }
 
 pub struct Input {
@@ -178,6 +210,12 @@ pub struct Input {
     pub keys: [u8; 32],
     pub grab: Option<Grab>,
     pub kgrab: Option<(u32, u32, bool)>,
+    /// the button whose press a synchronous GrabButton on this window took,
+    /// for AllowEvents(ReplayPointer) to hand on
+    pub replay: Option<(u8, u32)>,
+    /// the pointer is frozen (by a synchronous GrabButton) until the
+    /// grabber's AllowEvents: what came meanwhile
+    pub frozen: Option<Vec<Held>>,
     pub focus: u32,
     pub revert: u8,
     pub key_top: u32,
@@ -195,6 +233,8 @@ impl Default for Input {
             keys: [0; 32],
             grab: None,
             kgrab: None,
+            replay: None,
+            frozen: None,
             focus: 1,
             revert: 1,
             key_top: 0,
@@ -447,6 +487,7 @@ impl Server {
                 if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
                     self.input.grab = None;
                     self.update_cursor();
+                    self.thaw();
                 }
                 Ok(())
             }
@@ -455,10 +496,23 @@ impl Server {
                 need(rq, 12)?;
                 let (button, win, mods) = (rq[1], g32(rq, 4), g16(rq, 8));
                 let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
-                w.button_grabs.retain(|g| !(g.client == cid && (button == 0 || g.button == button) && (mods == ANY_MODIFIER || g.mods == mods)));
+                w.button_grabs.retain_mut(|g| g.client != cid || ungrab((g.button, g.mods), &mut g.except, (button, mods)));
                 Ok(())
             }
-            33..=35 => Ok(()), // passive key grabs, AllowEvents
+            33 | 34 => Ok(()), // passive key grabs
+            35 => {
+                // the pointer's modes (Async, Sync, Replay; AsyncBoth,
+                // SyncBoth) let it go; Sync freezes it again on the next
+                // grabbed press only
+                if self.input.grab.as_ref().is_some_and(|g| g.client == cid) {
+                    match rq[1] {
+                        2 => self.replay_pointer(),
+                        0 | 1 | 6 | 7 => self.thaw(),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
             30 => {
                 need(rq, 16)?;
                 if let Some(g) = self.input.grab.as_mut() {
@@ -805,6 +859,7 @@ impl Server {
         if let Some(g) = &self.input.grab {
             if !self.viewable(g.win) || self.is_inferior_or_self(g.win, win) {
                 self.input.grab = None;
+                self.thaw();
             }
         }
         if let Some((_, w, _)) = self.input.kgrab {
@@ -1125,19 +1180,93 @@ impl Server {
         if w.button_grabs.iter().any(|g| g.client != cid && overlaps(g)) {
             return Err(err(BAD_ACCESS, win));
         }
+        // the newest first, as Xorg keeps them
         w.button_grabs.retain(|g| !(g.client == cid && g.button == button && g.mods == mods));
-        w.button_grabs.push(ButtonGrab { client: cid, button, mods, owner_events: rq[1] != 0, mask, cursor });
+        let sync = rq[10] == 0;
+        w.button_grabs.insert(0, ButtonGrab { client: cid, button, mods, except: Vec::new(), owner_events: rq[1] != 0, sync, mask, cursor });
         Ok(())
     }
 
     /// The GrabButton a press of button starts: the one on the window
-    /// nearest the root, from there to the window under the pointer.
-    fn passive_grab(&self, button: u8) -> Option<Grab> {
+    /// nearest the root, from there to the window under the pointer
+    /// (below `under`, if given), and whether its pointer mode is
+    /// synchronous.
+    fn passive_grab(&self, button: u8, under: Option<u32>) -> Option<(Grab, bool)> {
         let mods = self.input.mods & 0xff;
-        self.ancestors(self.input.ptr_win).into_iter().rev().find_map(|w| {
+        let mut path = self.ancestors(self.input.ptr_win);
+        path.reverse();
+        if let Some(i) = under.and_then(|u| path.iter().position(|&w| w == u)) {
+            path.drain(..=i);
+        }
+        path.into_iter().find_map(|w| {
             let g = self.wins[&w].button_grabs.iter().find(|g| g.matches(button, mods))?;
-            Some(Grab { client: g.client, win: w, owner_events: g.owner_events, mask: g.mask, cursor: g.cursor, implicit: true })
+            Some((Grab { client: g.client, win: w, owner_events: g.owner_events, mask: g.mask, cursor: g.cursor, implicit: true }, g.sync))
         })
+    }
+
+    /// A press: to the grab it starts (a GrabButton's, below `under` if
+    /// given, else the implicit one), and to whoever that says.
+    fn press(&mut self, button: u8, state: u16, under: Option<u32>) {
+        self.input.replay = None;
+        if self.input.grab.is_none() {
+            if let Some((g, sync)) = self.passive_grab(button, under) {
+                if sync {
+                    self.input.replay = Some((button, g.win));
+                    self.input.frozen = Some(Vec::new());
+                }
+                self.input.grab = Some(g);
+                self.update_cursor();
+            }
+        }
+        let delivered = self.pointer_event(BUTTON_PRESS, button, BUTTON_PRESS_MASK, state);
+        if self.input.grab.is_none() {
+            if let Some((w, c)) = delivered {
+                let m = self.wins.get(&w).map_or(0, |x| x.mask_of(c));
+                self.input.grab = Some(Grab {
+                    client: c,
+                    win: w,
+                    owner_events: m & OWNER_GRAB_BUTTON_MASK != 0,
+                    mask: m,
+                    cursor: 0,
+                    implicit: true,
+                });
+            }
+        }
+    }
+
+    /// AllowEvents(ReplayPointer): the press a synchronous GrabButton took
+    /// goes on as if that grab (and any above it) weren't there; then
+    /// what was held back.
+    fn replay_pointer(&mut self) {
+        let Some((button, win)) = self.input.replay.take() else { return self.thaw() };
+        if !self.input.grab.as_ref().is_some_and(|g| g.win == win) {
+            return self.thaw();
+        }
+        self.input.grab = None;
+        let bit = 0x80u16 << button;
+        let state = self.input.mods | (self.input.buttons & !bit);
+        let held = std::mem::take(&mut self.input.frozen);
+        self.press(button, state, Some(win));
+        self.update_cursor();
+        self.release_held(held);
+        self.flush();
+    }
+
+    /// Let the pointer go, and handle what was held back (until a grab
+    /// freezes it again).
+    pub fn thaw(&mut self) {
+        self.input.replay = None;
+        let held = self.input.frozen.take();
+        self.release_held(held);
+    }
+
+    fn release_held(&mut self, held: Option<Vec<Held>>) {
+        for h in held.unwrap_or_default() {
+            match h {
+                Held::Motion(top, x, y) => self.input_motion(top, x, y),
+                Held::Button(top, b, press) => self.input_button(top, b, press),
+            }
+        }
     }
 
     // ---- focus ----
@@ -1344,6 +1473,10 @@ impl Server {
 
     /// The pointer moved over top (or left every window, top 0).
     pub fn input_motion(&mut self, top: u32, x: f64, y: f64) {
+        if let Some(q) = self.input.frozen.as_mut() {
+            q.push(Held::Motion(top, x, y));
+            return;
+        }
         if top != 0 {
             if let Some(w) = self.wins.get(&top) {
                 self.input.ptr = (w.x as f64 + x, w.y as f64 + y);
@@ -1368,6 +1501,10 @@ impl Server {
     }
 
     pub fn input_button(&mut self, top: u32, button: u8, press: bool) {
+        if let Some(q) = self.input.frozen.as_mut() {
+            q.push(Held::Button(top, button, press));
+            return;
+        }
         if top != 0 && self.input.ptr_top != top && self.input.buttons == 0 {
             self.input.ptr_top = top;
             self.repoint();
@@ -1375,27 +1512,8 @@ impl Server {
         let bit = if (1..=5).contains(&button) { 0x80u16 << button } else { 0 };
         let state = self.input.mods | self.input.buttons;
         if press {
-            if self.input.grab.is_none() {
-                if let Some(g) = self.passive_grab(button) {
-                    self.input.grab = Some(g);
-                    self.update_cursor();
-                }
-            }
-            let delivered = self.pointer_event(BUTTON_PRESS, button, BUTTON_PRESS_MASK, state);
+            self.press(button, state, None);
             self.input.buttons |= bit;
-            if self.input.grab.is_none() {
-                if let Some((w, c)) = delivered {
-                    let m = self.wins.get(&w).map_or(0, |x| x.mask_of(c));
-                    self.input.grab = Some(Grab {
-                        client: c,
-                        win: w,
-                        owner_events: m & OWNER_GRAB_BUTTON_MASK != 0,
-                        mask: m,
-                        cursor: 0,
-                        implicit: true,
-                    });
-                }
-            }
         } else {
             self.pointer_event(BUTTON_RELEASE, button, BUTTON_RELEASE_MASK, state);
             self.input.buttons &= !bit;

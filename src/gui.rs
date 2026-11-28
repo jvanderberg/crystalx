@@ -57,10 +57,13 @@ impl App {
             return (top, x, y);
         }
         let (rx, ry) = (w.x as f64 + x, w.y as f64 + y);
+        // only override-redirect windows (menus): they're above the rest on
+        // the screen too, whereas the X stacking order of the others
+        // needn't be the system's
         let over = srv.wins[&ROOT].children.iter().rev().copied().find(|t| {
             let w = &srv.wins[t];
             let (ww, wh) = ((w.w + 2 * w.bw) as f64, (w.h + 2 * w.bw) as f64);
-            w.mapped && rx >= w.x as f64 && ry >= w.y as f64 && rx < w.x as f64 + ww && ry < w.y as f64 + wh
+            w.mapped && w.override_redirect && rx >= w.x as f64 && ry >= w.y as f64 && rx < w.x as f64 + ww && ry < w.y as f64 + wh
         });
         match over.map(|t| (t, &srv.wins[&t])) {
             Some((t, w)) => (t, rx - w.x as f64, ry - w.y as f64),
