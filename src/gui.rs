@@ -352,7 +352,7 @@ impl ApplicationHandler<Msg> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * 15.0, y as f64 * 15.0),
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * ui::WHEEL_STEP, y as f64 * ui::WHEEL_STEP),
                     MouseScrollDelta::PixelDelta(p) => {
                         let l = p.to_logical::<f64>(sf);
                         (l.x, l.y)
@@ -362,13 +362,13 @@ impl ApplicationHandler<Msg> for App {
                 acc.0 += dx;
                 acc.1 += dy;
                 let mut clicks = Vec::new();
-                while acc.1.abs() >= 15.0 {
+                while acc.1.abs() >= ui::WHEEL_STEP {
                     clicks.push(if acc.1 > 0.0 { 4 } else { 5 });
-                    acc.1 -= 15.0 * acc.1.signum();
+                    acc.1 -= ui::WHEEL_STEP * acc.1.signum();
                 }
-                while acc.0.abs() >= 15.0 {
+                while acc.0.abs() >= ui::WHEEL_STEP {
                     clicks.push(if acc.0 > 0.0 { 6 } else { 7 });
-                    acc.0 -= 15.0 * acc.0.signum();
+                    acc.0 -= ui::WHEEL_STEP * acc.0.signum();
                 }
                 for c in clicks {
                     self.srv().input_button(top, c, true);
