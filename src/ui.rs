@@ -14,6 +14,10 @@ pub const SANS: usize = 0;
 pub const SANS_BOLD: usize = 1;
 pub const MONO: usize = 4;
 
+/// Points of trackpad scrolling per X wheel click (buttons 4 to 7). macOS
+/// counts 10 points as a line, and XQuartz sends a click a line.
+pub const WHEEL_STEP: f64 = 10.0;
+
 pub struct Glyph {
     pub xmin: i32,
     pub ymin: i32,

@@ -979,13 +979,13 @@ impl App {
         match self.over {
             Over::X(t) => {
                 let mut clicks = Vec::new();
-                while self.scroll.1.abs() >= 15.0 {
+                while self.scroll.1.abs() >= ui::WHEEL_STEP {
                     clicks.push(if self.scroll.1 > 0.0 { 4 } else { 5 });
-                    self.scroll.1 -= 15.0 * self.scroll.1.signum();
+                    self.scroll.1 -= ui::WHEEL_STEP * self.scroll.1.signum();
                 }
-                while self.scroll.0.abs() >= 15.0 {
+                while self.scroll.0.abs() >= ui::WHEEL_STEP {
                     clicks.push(if self.scroll.0 > 0.0 { 6 } else { 7 });
-                    self.scroll.0 -= 15.0 * self.scroll.0.signum();
+                    self.scroll.0 -= ui::WHEEL_STEP * self.scroll.0.signum();
                 }
                 for c in clicks {
                     self.srv().input_button(t, c, true);
@@ -1324,7 +1324,11 @@ impl ApplicationHandler<Msg> for App {
             WindowEvent::MouseInput { state, button, .. } => self.button(el, button, state == ElementState::Pressed),
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x as f64 * 15.0, y as f64 * 15.0),
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        // a line: one click over an X window, about a row over a terminal
+                        let l = if matches!(self.over, Over::X(_)) { ui::WHEEL_STEP } else { 15.0 };
+                        (x as f64 * l, y as f64 * l)
+                    }
                     MouseScrollDelta::PixelDelta(p) => {
                         let sf = self.win.as_ref().map_or(1.0, |w| w.scale_factor());
                         let l = p.to_logical::<f64>(sf);
