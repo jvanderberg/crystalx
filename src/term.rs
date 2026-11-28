@@ -404,8 +404,7 @@ impl TermTab {
                 if let Some(fc) = kit.face_for(face, c) {
                     let g = kit.glyph(fc, cell.px, c);
                     // centred in its cell(s), whatever the face's width
-                    let adv = kit.faces[fc].metrics(c, cell.px).advance_width;
-                    let dx = ((w as f32 - adv) / 2.0).round() as i32;
+                    let dx = ((w as f32 - g.adv) / 2.0).round() as i32;
                     cv.glyph(&g, x + dx, y + cell.ascent, fg);
                 }
             }

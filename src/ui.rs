@@ -4,8 +4,10 @@
 //! frame put on the screen. Shared by both front ends.
 
 use crate::font::FACES;
+use crate::raster::Pt;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use winit::keyboard::ModifiersState;
 use winit::window::CursorIcon;
@@ -24,6 +26,8 @@ pub const WHEEL_STEP: f64 = 10.0;
 pub const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 
 pub struct Glyph {
+    /// how far it moves the pen
+    pub adv: f32,
     pub xmin: i32,
     pub ymin: i32,
     pub w: i32,
@@ -32,23 +36,169 @@ pub struct Glyph {
 }
 
 /// The faces, and the glyphs drawn so far, by (face, size in device
-/// pixels, character).
+/// pixels, character). The built-in faces come first, then fonts of the
+/// system's for what DejaVu doesn't have (Japanese, Chinese and Korean,
+/// among others): each read the first time a character needs it, and its
+/// glyphs outlined one at a time as they are drawn.
 pub struct Kit {
-    pub faces: Vec<fontdue::Font>,
+    faces: Vec<fontdue::Font>,
+    system: RefCell<Vec<SystemFont>>,
+    /// the face for each character the built-in faces don't have
+    found: RefCell<HashMap<char, Option<usize>>>,
     cache: RefCell<HashMap<(usize, u32, char), Rc<Glyph>>>,
+}
+
+/// A font file of the system's, and which face in it (empty if unreadable).
+struct SystemFont {
+    file: (PathBuf, u32),
+    data: Vec<u8>,
+}
+
+impl SystemFont {
+    fn face(&self) -> Option<ttf_parser::Face<'_>> {
+        ttf_parser::Face::parse(&self.data, self.file.1).ok()
+    }
+
+    fn glyph_of(face: &ttf_parser::Face, c: char) -> Option<ttf_parser::GlyphId> {
+        face.glyph_index(c).filter(|g| g.0 != 0)
+    }
+
+    fn has(&self, c: char) -> bool {
+        self.face().is_some_and(|f| SystemFont::glyph_of(&f, c).is_some())
+    }
+
+    fn glyph(&self, px: f32, c: char) -> Glyph {
+        let none = |adv| Glyph { adv, xmin: 0, ymin: 0, w: 0, h: 0, a: Vec::new() };
+        let Some(face) = self.face() else { return none(0.0) };
+        let Some(id) = SystemFont::glyph_of(&face, c) else { return none(0.0) };
+        let adv = face.glyph_hor_advance(id).unwrap_or(0) as f32 * px / face.units_per_em() as f32;
+        let mut o = Outline { s: px as f64 / face.units_per_em() as f64, polys: Vec::new(), cur: Vec::new() };
+        face.outline_glyph(id, &mut o);
+        o.end();
+        // in pixels, y down from the baseline; moved to start at 0, 0 for
+        // the rasterizer, which keeps to the positive quarter
+        let pts = || o.polys.iter().flatten();
+        let ox = pts().map(|p| p.0).fold(f64::MAX, f64::min).floor();
+        let oy = pts().map(|p| p.1).fold(f64::MAX, f64::min).floor();
+        let x1 = pts().map(|p| p.0).fold(f64::MIN, f64::max);
+        let y1 = pts().map(|p| p.1).fold(f64::MIN, f64::max);
+        if ox > x1 {
+            return none(adv);
+        }
+        let polys: Vec<Vec<Pt>> = o.polys.iter().map(|p| p.iter().map(|&(x, y)| (x - ox, y - oy)).collect()).collect();
+        let (cw, ch) = ((x1 - ox).ceil() as i32 + 1, (y1 - oy).ceil() as i32 + 1);
+        match crate::raster::aa_coverage(&polys, cw, ch) {
+            Some((bx, by, w, h, a)) => Glyph { adv, xmin: ox as i32 + bx, ymin: -(oy as i32 + by + h), w, h, a },
+            None => none(adv),
+        }
+    }
+}
+
+/// A glyph's outline as polygons, in pixels with y going down.
+struct Outline {
+    s: f64,
+    polys: Vec<Vec<Pt>>,
+    cur: Vec<Pt>,
+}
+
+impl Outline {
+    fn pt(&self, x: f32, y: f32) -> Pt {
+        (x as f64 * self.s, -y as f64 * self.s)
+    }
+
+    fn end(&mut self) {
+        let p = std::mem::take(&mut self.cur);
+        if p.len() > 2 {
+            self.polys.push(p);
+        }
+    }
+
+    /// A curve from the last point through the controls to the last of
+    /// them, in pieces that stray from it by at most a tenth of a pixel.
+    fn curve(&mut self, ctl: &[Pt]) {
+        let mut pts = vec![*self.cur.last().unwrap_or(&ctl[0])];
+        pts.extend_from_slice(ctl);
+        // a chord over 1/n of the curve strays by at most |B''| / 8n^2, and
+        // |B''| is at most deg (deg - 1) times the largest second difference
+        let dd = pts.windows(3).map(|w| (w[0].0 - 2.0 * w[1].0 + w[2].0).hypot(w[0].1 - 2.0 * w[1].1 + w[2].1)).fold(0.0, f64::max);
+        let deg = ctl.len() as f64;
+        let n = ((deg * (deg - 1.0) * dd / 8.0 / 0.1).sqrt().ceil() as usize).clamp(1, 64);
+        for k in 1..=n {
+            let t = k as f64 / n as f64;
+            let mut q = pts.clone();
+            while q.len() > 1 {
+                q = q.windows(2).map(|w| (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t)).collect();
+            }
+            self.cur.push(q[0]);
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.end();
+        let p = self.pt(x, y);
+        self.cur.push(p);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p = self.pt(x, y);
+        self.cur.push(p);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let ctl = [self.pt(x1, y1), self.pt(x, y)];
+        self.curve(&ctl);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let ctl = [self.pt(x1, y1), self.pt(x2, y2), self.pt(x, y)];
+        self.curve(&ctl);
+    }
+    fn close(&mut self) {
+        self.end();
+    }
 }
 
 impl Kit {
     pub fn new() -> Kit {
         let faces = FACES.iter().map(|b| fontdue::Font::from_bytes(*b, fontdue::FontSettings::default()).expect("embedded font")).collect();
-        Kit { faces, cache: RefCell::new(HashMap::new()) }
+        Kit { faces, system: RefCell::new(Vec::new()), found: RefCell::new(HashMap::new()), cache: RefCell::new(HashMap::new()) }
     }
 
     /// The face that has c: the one asked for, else another of the same
-    /// style, else none.
+    /// style, else a font of the system's, else none.
     pub fn face_for(&self, face: usize, c: char) -> Option<usize> {
         let style = face % 4;
-        [face, 4 + style, style, 8 + style, 4, 0].into_iter().find(|&f| self.faces[f].lookup_glyph_index(c) != 0)
+        [face, 4 + style, style, 8 + style, 4, 0].into_iter().find(|&f| self.faces[f].lookup_glyph_index(c) != 0).or_else(|| self.system_face(c))
+    }
+
+    fn system_face(&self, c: char) -> Option<usize> {
+        if let Some(&f) = self.found.borrow().get(&c) {
+            return f;
+        }
+        let f = self.find_system_face(c).map(|i| self.faces.len() + i);
+        self.found.borrow_mut().insert(c, f);
+        f
+    }
+
+    /// A system font already read that has c, else the first of those the
+    /// system offers for it that does.
+    fn find_system_face(&self, c: char) -> Option<usize> {
+        if let Some(i) = self.system.borrow().iter().position(|f| f.has(c)) {
+            return Some(i);
+        }
+        for file in crate::platform::fonts_with(c) {
+            if self.system.borrow().iter().any(|f| f.file == file) {
+                continue;
+            }
+            let data = std::fs::read(&file.0).unwrap_or_default();
+            let font = SystemFont { file, data };
+            let has = font.has(c);
+            let mut system = self.system.borrow_mut();
+            system.push(font);
+            if has {
+                return Some(system.len() - 1);
+            }
+        }
+        None
     }
 
     pub fn glyph(&self, face: usize, px: f32, c: char) -> Rc<Glyph> {
@@ -56,17 +206,19 @@ impl Kit {
         if let Some(g) = self.cache.borrow().get(&key) {
             return g.clone();
         }
-        let (m, a) = self.faces[face].rasterize(c, px);
-        let g = Rc::new(Glyph { xmin: m.xmin, ymin: m.ymin, w: m.width as i32, h: m.height as i32, a });
+        let g = Rc::new(match self.faces.get(face) {
+            Some(f) => {
+                let (m, a) = f.rasterize(c, px);
+                Glyph { adv: m.advance_width, xmin: m.xmin, ymin: m.ymin, w: m.width as i32, h: m.height as i32, a }
+            }
+            None => self.system.borrow()[face - self.faces.len()].glyph(px, c),
+        });
         self.cache.borrow_mut().insert(key, g.clone());
         g
     }
 
     pub fn advance(&self, face: usize, px: f32, c: char) -> f32 {
-        match self.face_for(face, c) {
-            Some(f) => self.faces[f].metrics(c, px).advance_width,
-            None => 0.0,
-        }
+        self.face_for(face, c).map_or(0.0, |f| self.glyph(f, px, c).adv)
     }
 
     /// (ascent, descent) in pixels, descent positive.
@@ -202,7 +354,7 @@ impl<'a> Canvas<'a> {
             if let Some(f) = kit.face_for(face, c) {
                 let g = kit.glyph(f, px, c);
                 self.glyph(&g, pen.round() as i32, base, color);
-                pen += kit.faces[f].metrics(c, px).advance_width;
+                pen += g.adv;
             }
         }
         pen.round() as i32
