@@ -132,17 +132,70 @@ pub fn fonts_with(_c: char) -> Vec<(std::path::PathBuf, u32)> {
 }
 
 /// Fonts of the system's to draw a character the built-in faces don't
-/// have: file, and face in it, best first. Some may not have c either.
+/// have: file, and face in it, best first.
 #[cfg(not(target_os = "macos"))]
 pub fn fonts_with(c: char) -> Vec<(std::path::PathBuf, u32)> {
-    // fontconfig's choice of a monospace font with c, if it is installed
-    let pattern = format!("monospace:charset={:x}", c as u32);
-    let out = std::process::Command::new("fc-match").args(["--format=%{file}\n%{index}\n", &pattern]).output();
-    let Ok(out) = out else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    match (lines.next(), lines.next().and_then(|i| i.parse().ok())) {
-        (Some(file), Some(index)) if out.status.success() && !file.is_empty() => vec![(file.into(), index)],
-        _ => Vec::new(),
+    // fontconfig's fonts, best for monospace first, asked for once
+    static OFFERED: std::sync::OnceLock<Vec<Offered>> = std::sync::OnceLock::new();
+    let offered = OFFERED.get_or_init(|| {
+        let format = "--format=%{file}\t%{index}\t%{outline}\t%{color}\t%{charset}\n";
+        let out = std::process::Command::new("fc-match").args(["-s", format, "monospace"]).output();
+        out.map(|o| parse_offered(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    });
+    let c = c as u32;
+    offered.iter().filter(|f| f.ranges.iter().any(|&(a, b)| a <= c && c <= b)).take(3).map(|f| f.file.clone()).collect()
+}
+
+/// A font fontconfig offers: its file and face, and its characters as
+/// ranges.
+#[cfg(any(not(target_os = "macos"), test))]
+struct Offered {
+    file: (std::path::PathBuf, u32),
+    ranges: Vec<(u32, u32)>,
+}
+
+/// fc-match -s's fonts (file, index, outline, color and charset, by tabs),
+/// those that can be drawn from outlines.
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_offered(text: &str) -> Vec<Offered> {
+    let mut v: Vec<Offered> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [file, index, outline, color, charset] = f[..] else { continue };
+        // bitmap fonts (colour emoji among them) have no outlines to draw
+        if file.is_empty() || outline != "True" || color == "True" {
+            continue;
+        }
+        // a variable font's named instance is in the top 16 bits
+        let Ok(index) = index.parse::<u32>() else { continue };
+        let file = (file.into(), index & 0xffff);
+        if v.iter().any(|o| o.file == file) {
+            continue;
+        }
+        let range = |r: &str| {
+            let (a, b) = r.split_once('-').unwrap_or((r, r));
+            Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
+        };
+        v.push(Offered { file, ranges: charset.split_whitespace().filter_map(range).collect() });
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offered_fonts() {
+        let text = "/f/Mono.ttf\t0\tTrue\tFalse\t20-7e a0\n\
+                    /f/Emoji.ttf\t0\tTrue\tTrue\t1f600-1f64f\n\
+                    /f/Bitmap.pcf\t0\tFalse\tFalse\t20-7e\n\
+                    /f/Var.ttf\t65537\tTrue\tFalse\t3040-309f\n\
+                    /f/Var.ttf\t131073\tTrue\tFalse\t3040-309f\n";
+        let v = parse_offered(text);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].file, ("/f/Mono.ttf".into(), 0));
+        assert_eq!(v[0].ranges, [(0x20, 0x7e), (0xa0, 0xa0)]);
+        assert_eq!(v[1].file, ("/f/Var.ttf".into(), 1));
     }
 }

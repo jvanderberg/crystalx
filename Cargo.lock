@@ -299,6 +299,7 @@ dependencies = [
  "alacritty_terminal",
  "arboard",
  "fontdue",
+ "memmap2",
  "softbuffer",
  "ttf-parser",
  "winit",
