@@ -215,7 +215,7 @@ impl Server {
                 if w == 0 || h == 0 {
                     return Err(err(BAD_VALUE, 0));
                 }
-                if !matches!(depth, 1 | 4 | 8 | 15 | 16 | 24 | 32) {
+                if !matches!(depth, 1 | 4 | 8 | 15 | 16 | 24 | 32) && depth != crate::visual::get().depth {
                     return Err(err(BAD_VALUE, depth as u32));
                 }
                 self.pixmaps.insert(pid, Pix::new_ref(w, h, depth, s));
@@ -628,11 +628,11 @@ impl Server {
                     }
                 }
             }
-            (2, 4) | (2, 8) | (2, 15) | (2, 16) => {
+            (2, 2) | (2, 4) | (2, 8) | (2, 15) | (2, 16) => {
                 if ddepth != depth {
                     return Err(err(BAD_MATCH, 0));
                 }
-                // 8 bits a pixel for depths 4 and 8, 16 for 15 and 16
+                // 8 bits a pixel for depths 2, 4 and 8, 16 for 15 and 16
                 let bytes = if depth > 8 { 2 } else { 1 };
                 let stride = pad4(w as usize * bytes);
                 need(data, stride * h as usize)?;
@@ -707,7 +707,7 @@ impl Server {
                     }
                 }
             }
-            (2, 4) | (2, 8) => {
+            (2, 2) | (2, 4) | (2, 8) => {
                 for yy in y..y + h {
                     for xx in x..x + w {
                         p8(&mut r, at(xx, yy) as u8);

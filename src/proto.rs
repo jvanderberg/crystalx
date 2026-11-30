@@ -171,6 +171,8 @@ pub const PF_A1: u32 = 0x110;
 pub const PF_A8: u32 = 0x111;
 pub const PF_RGB24: u32 = 0x112;
 pub const PF_ARGB32: u32 = 0x113;
+/// the screen's palette, on a static visual (depth 2 or 4)
+pub const PF_INDEXED: u32 = 0x114;
 
 pub const CLIENT_SHIFT: u32 = 21;
 pub const ID_MASK: u32 = (1 << CLIENT_SHIFT) - 1;

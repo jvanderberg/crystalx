@@ -143,7 +143,7 @@ impl Server {
             input: Input::default(),
             os_clip: None,
             sync_primary: true,
-            dummy: Pix::new_ref(1, 1, 24, 1),
+            dummy: Pix::new_ref(1, 1, crate::visual::get().depth, 1),
             verbose: false,
             trace: false,
             cookie: None,
@@ -314,8 +314,20 @@ impl Server {
         p16(&mut v, MAX_REQ_WORDS as u16);
         p8(&mut v, 1); // screens
         // every depth RENDER requires (libXrender turns RENDER off if one
-        // is missing); only 24 has a visual, the rest are for pixmaps
-        let formats: [(u8, u8); 7] = [(1, 1), (4, 8), (8, 8), (15, 16), (16, 16), (24, 32), (32, 32)];
+        // is missing), and the screen's; only the screen's has a visual, the
+        // rest are for pixmaps. Depths 2 and 4 take 8 bits a pixel.
+        let vis = crate::visual::get();
+        let mut depths = vec![vis.depth];
+        depths.extend([1u8, 4, 8, 15, 16, 24, 32].into_iter().filter(|&d| d != vis.depth));
+        let bpp = |d: u8| match d {
+            1 => 1,
+            2..=8 => 8,
+            9..=16 => 16,
+            _ => 32,
+        };
+        let mut fdepths = depths.clone();
+        fdepths.sort();
+        let formats: Vec<(u8, u8)> = fdepths.iter().map(|&d| (d, bpp(d))).collect();
         p8(&mut v, formats.len() as u8);
         p8(&mut v, 0); // image byte order: LSBFirst
         p8(&mut v, 0); // bitmap bit order: LSBFirst
@@ -335,8 +347,8 @@ impl Server {
         // the screen
         p32(&mut v, ROOT);
         p32(&mut v, COLORMAP);
-        p32(&mut v, 0xffffff);
-        p32(&mut v, 0);
+        p32(&mut v, vis.white());
+        p32(&mut v, vis.black());
         p32(&mut v, self.wins[&ROOT].all_masks());
         p16(&mut v, self.screen_w as u16);
         p16(&mut v, self.screen_h as u16);
@@ -347,21 +359,27 @@ impl Server {
         p32(&mut v, VISUAL);
         p8(&mut v, 2); // backing stores: Always (every window is backed)
         p8(&mut v, 0);
-        p8(&mut v, 24);
-        p8(&mut v, 7); // depths
-        for d in [24u8, 1, 4, 8, 15, 16, 32] {
+        p8(&mut v, vis.depth);
+        p8(&mut v, depths.len() as u8);
+        for &d in &depths {
+            let has = d == vis.depth;
             p8(&mut v, d);
             p8(&mut v, 0);
-            p16(&mut v, if d == 24 { 1 } else { 0 });
+            p16(&mut v, has as u16);
             p32(&mut v, 0);
-            if d == 24 {
+            if has {
                 p32(&mut v, VISUAL);
-                p8(&mut v, 4); // TrueColor
-                p8(&mut v, 8);
-                p16(&mut v, 256);
-                p32(&mut v, 0xff0000);
-                p32(&mut v, 0xff00);
-                p32(&mut v, 0xff);
+                p8(&mut v, vis.class);
+                p8(&mut v, 8); // bits per RGB value
+                if vis.indexed() {
+                    p16(&mut v, vis.palette.len() as u16);
+                    v.extend_from_slice(&[0; 12]); // no masks
+                } else {
+                    p16(&mut v, 256);
+                    p32(&mut v, 0xff0000);
+                    p32(&mut v, 0xff00);
+                    p32(&mut v, 0xff);
+                }
                 p32(&mut v, 0);
             }
         }
@@ -1002,12 +1020,12 @@ impl Server {
             84 => {
                 need(rq, 16)?;
                 let (rr, gg, bb) = (g16(rq, 8), g16(rq, 10), g16(rq, 12));
+                let (px, shown) = color_cell((rr >> 8) as u8, (gg >> 8) as u8, (bb >> 8) as u8);
                 let mut r = vec![0u8; 32];
-                let (r8, g8_, b8) = (rr >> 8, gg >> 8, bb >> 8);
-                s16(&mut r, 8, r8 * 0x101);
-                s16(&mut r, 10, g8_ * 0x101);
-                s16(&mut r, 12, b8 * 0x101);
-                s32(&mut r, 16, (r8 as u32) << 16 | (g8_ as u32) << 8 | b8 as u32);
+                for (i, x) in shown.iter().enumerate() {
+                    s16(&mut r, 8 + 2 * i, *x);
+                }
+                s32(&mut r, 16, px);
                 self.reply(cid, r);
                 Ok(())
             }
@@ -1015,22 +1033,24 @@ impl Server {
                 need(rq, 12)?;
                 let name = latin1(rq, 12, g16(rq, 8) as usize);
                 let (r8, g8_, b8) = crate::colors::lookup(&name).ok_or(err(BAD_NAME, 0))?;
+                let (px, shown) = color_cell(r8, g8_, b8);
+                let exact = [r8 as u16 * 0x101, g8_ as u16 * 0x101, b8 as u16 * 0x101];
                 let mut r = vec![0u8; 32];
-                let v = [r8 as u16 * 0x101, g8_ as u16 * 0x101, b8 as u16 * 0x101];
-                if rq[0] == 85 {
-                    s32(&mut r, 8, (r8 as u32) << 16 | (g8_ as u32) << 8 | b8 as u32);
-                    for (i, x) in v.iter().chain(v.iter()).enumerate() {
-                        s16(&mut r, 12 + 2 * i, *x);
-                    }
+                // AllocNamedColor: the pixel, then the exact and the shown
+                // colour; LookupColor: the two colours
+                let at = if rq[0] == 85 {
+                    s32(&mut r, 8, px);
+                    12
                 } else {
-                    for (i, x) in v.iter().chain(v.iter()).enumerate() {
-                        s16(&mut r, 8 + 2 * i, *x);
-                    }
+                    8
+                };
+                for (i, x) in exact.iter().chain(shown.iter()).enumerate() {
+                    s16(&mut r, at + 2 * i, *x);
                 }
                 self.reply(cid, r);
                 Ok(())
             }
-            86 | 87 => Err(err(BAD_ALLOC, 0)), // TrueColor: no writable cells
+            86 | 87 => Err(err(BAD_ALLOC, 0)), // static visuals: no writable cells
             88 => Ok(()),
             89 | 90 => Err(err(BAD_ACCESS, 0)),
             91 => {
@@ -1039,7 +1059,7 @@ impl Server {
                 let mut r = vec![0u8; 32];
                 s16(&mut r, 8, n as u16);
                 for i in 0..n {
-                    let px = g32(rq, 8 + 4 * i);
+                    let px = crate::visual::get().rgb(g32(rq, 8 + 4 * i));
                     for sh in [16, 8, 0] {
                         p16(&mut r, ((px >> sh) & 255) as u16 * 0x101);
                     }
@@ -1162,4 +1182,14 @@ impl Server {
             _ => Err(err(BAD_REQUEST, 0)),
         }
     }
+}
+
+/// The pixel for a colour (8 bits a channel), and the colour it shows as
+/// (16 bits a channel): the colour itself on TrueColor, the nearest
+/// palette entry on a static visual.
+fn color_cell(r: u8, g: u8, b: u8) -> (u32, [u16; 3]) {
+    let vis = crate::visual::get();
+    let px = vis.nearest(r, g, b);
+    let c = vis.rgb(px);
+    (px, [(c >> 16) as u16 * 0x101, (c >> 8 & 255) as u16 * 0x101, (c & 255) as u16 * 0x101])
 }

@@ -62,9 +62,9 @@ impl Win {
             w,
             h,
             bw,
-            depth: if input_only { 0 } else { 24 },
+            depth: if input_only { 0 } else { crate::visual::get().depth },
             input_only,
-            pix: if input_only || scale == 0 { None } else { Some(Pix::new_ref(w, h, 24, scale)) },
+            pix: if input_only || scale == 0 { None } else { Some(Pix::new_ref(w, h, crate::visual::get().depth, scale)) },
             bg: Bg::None,
             border: Bg::Pixel(0),
             bit_gravity: 0,
@@ -289,7 +289,7 @@ impl Default for Input {
 }
 
 fn pixel_value(v: u32) -> u32 {
-    v & 0xffffff
+    v & crate::raster::depth_mask(crate::visual::get().depth)
 }
 
 impl Server {
@@ -679,7 +679,7 @@ impl Server {
         }
         let input_only = class == 2 || (class == 0 && p.input_only);
         let depth = rq[1];
-        if !input_only && depth != 0 && depth != 24 {
+        if !input_only && depth != 0 && depth != crate::visual::get().depth {
             return Err(err(BAD_MATCH, 0));
         }
         if input_only && bw != 0 {
@@ -852,7 +852,7 @@ impl Server {
                         let tx = (dx + ox * s).rem_euclid(t.pw);
                         let ty = (dy + oy * s).rem_euclid(t.ph);
                         let i = (dy * p.pw + dx) as usize;
-                        p.d[i] = t.d[(ty * t.pw + tx) as usize] & 0xffffff;
+                        p.d[i] = pixel_value(t.d[(ty * t.pw + tx) as usize]);
                     }
                 }
             }
@@ -2039,6 +2039,16 @@ impl Server {
         }
         drop(p);
         self.compose_children(top, out, ow, 0, ox, oy, c);
+        // what the screen shows: palette entries become their colours
+        let vis = crate::visual::get();
+        if vis.indexed() {
+            for y in c[1]..c[3] {
+                let d = (y * ow + c[0]) as usize;
+                for v in &mut out[d..d + n] {
+                    *v = vis.rgb(*v);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2076,7 +2086,7 @@ impl Server {
                             (_, Some(t)) => t.d[((y - inner[1]).rem_euclid(t.ph) * t.pw + (x - inner[0]).rem_euclid(t.pw)) as usize],
                             _ => 0,
                         };
-                        out[(y * ow + x) as usize] = v & 0xffffff;
+                        out[(y * ow + x) as usize] = pixel_value(v);
                     }
                 }
             }
