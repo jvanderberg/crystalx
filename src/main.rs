@@ -19,6 +19,7 @@ mod server;
 mod tabs;
 mod term;
 mod ui;
+mod visual;
 mod window;
 mod xkb;
 
@@ -42,7 +43,7 @@ pub struct Args {
     pub emulate_middle: bool,
 }
 
-const USAGE: &str = "usage: crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N]
+const USAGE: &str = "usage: crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N] [--depth N]
                [--headless [--size WxH]] [--no-primary] [--no-emulate-middle] [--verbose]
   (default)       a window of tabs: terminals, and the X programs run from them
   --windows       just the X server: each X window a window of its own
@@ -51,6 +52,8 @@ const USAGE: &str = "usage: crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N]
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1);
                   with --windows, anyone who can reach it can use the display
   --scale N       device pixels per X pixel (default: the screen's, rounded up)
+  --depth N       the screen's depth: 24 (TrueColor, the default), 4 (the 16
+                  VGA colours) or 2 (four greys)
   --headless      no windows: draw in memory (for tests; see README)
   --size WxH      the headless screen (default 1920x1080)
   --no-primary    don't copy the PRIMARY selection to the clipboard
@@ -92,6 +95,12 @@ fn parse_args() -> Args {
             "--windows" => a.windows = true,
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--scale" => a.scale = next(&mut i).and_then(|x| x.parse().ok()).filter(|x| (1..=4).contains(x)).or_else(|| die(USAGE)),
+            "--depth" => {
+                let d = next(&mut i).and_then(|x| x.parse::<u8>().ok()).unwrap_or_else(|| die(USAGE));
+                if let Err(e) = visual::set(d) {
+                    die::<()>(&format!("crystalx: {e}"));
+                }
+            }
             "--headless" => a.headless = true,
             "--size" => {
                 let t = next(&mut i).unwrap_or_default();

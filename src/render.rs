@@ -69,7 +69,12 @@ fn fixed(rq: &[u8], o: usize) -> f64 {
 
 /// A pixel of a drawable as premultiplied RGBA.
 fn unpack(v: u32, depth: u8) -> [f32; 4] {
+    let vis = crate::visual::get();
+    let v = if vis.paletted(depth) { vis.rgb(v) } else { v };
     let c = |sh: u32| ((v >> sh) & 255) as f32 / 255.0;
+    if vis.paletted(depth) {
+        return [c(16), c(8), c(0), 1.0];
+    }
     match depth {
         32 => [c(16), c(8), c(0), c(24)],
         24 => [c(16), c(8), c(0), 1.0],
@@ -80,6 +85,10 @@ fn unpack(v: u32, depth: u8) -> [f32; 4] {
 
 fn pack(c: [f32; 4], depth: u8) -> u32 {
     let b = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let vis = crate::visual::get();
+    if vis.paletted(depth) {
+        return vis.nearest(b(c[0]) as u8, b(c[1]) as u8, b(c[2]) as u8);
+    }
     match depth {
         32 => b(c[3]) << 24 | b(c[0]) << 16 | b(c[1]) << 8 | b(c[2]),
         24 => b(c[0]) << 16 | b(c[1]) << 8 | b(c[2]),
@@ -230,6 +239,7 @@ impl Server {
             PF_A8 => Some(8),
             PF_RGB24 => Some(24),
             PF_ARGB32 => Some(32),
+            PF_INDEXED if crate::visual::get().indexed() => Some(crate::visual::get().depth),
             _ => None,
         }
     }
@@ -306,6 +316,7 @@ impl Server {
             _ => None,
         };
         let dm = depth_mask(depth);
+        let paletted = crate::visual::get().paletted(depth);
         for y in y0..y1 {
             for x in x0..x1 {
                 if let Some(rs) = &crects {
@@ -333,7 +344,21 @@ impl Server {
                     continue;
                 }
                 let sc = solid.unwrap_or_else(|| sp.fetch(x, y, s, sdx, sdy, sref.as_deref()));
-                let sc = [sc[0] * m, sc[1] * m, sc[2] * m, sc[3] * m];
+                let sc = if paletted {
+                    // no blending on a palette: a pixel is covered (by an
+                    // opaque source) or it isn't
+                    let a = sc[3] * m;
+                    if a < 0.5 {
+                        if op == 3 {
+                            continue;
+                        }
+                        [0.0; 4]
+                    } else {
+                        [sc[0] / sc[3], sc[1] / sc[3], sc[2] / sc[3], 1.0]
+                    }
+                } else {
+                    [sc[0] * m, sc[1] * m, sc[2] * m, sc[3] * m]
+                };
                 let i = (y * d.pw + x) as usize;
                 let dc = unpack(d.d[i], depth);
                 let (fa, fb) = factors(op, sc[3], dc[3]);
@@ -380,46 +405,73 @@ impl Server {
                 Ok(())
             }
             1 => {
+                let vis = crate::visual::get();
                 let mut r = vec![0u8; 32];
-                let formats: [(u32, u8, [u16; 8]); 4] = [
-                    (PF_A1, 1, [0, 0, 0, 0, 0, 0, 0, 1]),
-                    (PF_A8, 8, [0, 0, 0, 0, 0, 0, 0, 0xff]),
-                    (PF_RGB24, 24, [16, 0xff, 8, 0xff, 0, 0xff, 0, 0]),
-                    (PF_ARGB32, 32, [16, 0xff, 8, 0xff, 0, 0xff, 24, 0xff]),
+                // (id, Direct or Indexed, depth, channel shifts and masks)
+                let mut formats: Vec<(u32, u8, u8, [u16; 8])> = vec![
+                    (PF_A1, 1, 1, [0, 0, 0, 0, 0, 0, 0, 1]),
+                    (PF_A8, 1, 8, [0, 0, 0, 0, 0, 0, 0, 0xff]),
+                    (PF_RGB24, 1, 24, [16, 0xff, 8, 0xff, 0, 0xff, 0, 0]),
+                    (PF_ARGB32, 1, 32, [16, 0xff, 8, 0xff, 0, 0xff, 24, 0xff]),
                 ];
+                if vis.indexed() {
+                    formats.push((PF_INDEXED, 0, vis.depth, [0; 8]));
+                }
+                let screen_fmt = if vis.indexed() { PF_INDEXED } else { PF_RGB24 };
+                let mut depths = vec![vis.depth];
+                depths.extend([1u8, 8, 24, 32].into_iter().filter(|&d| d != vis.depth));
                 s32(&mut r, 8, formats.len() as u32);
                 s32(&mut r, 12, 1);
-                s32(&mut r, 16, 4);
+                s32(&mut r, 16, depths.len() as u32);
                 s32(&mut r, 20, 1);
                 s32(&mut r, 24, 1);
-                for (id, depth, m) in formats {
+                for (id, ty, depth, m) in formats {
                     p32(&mut r, id);
-                    p8(&mut r, 1); // Direct
+                    p8(&mut r, ty);
                     p8(&mut r, depth);
                     p16(&mut r, 0);
                     for v in m {
                         p16(&mut r, v);
                     }
-                    p32(&mut r, 0);
+                    p32(&mut r, if ty == 0 { COLORMAP } else { 0 });
                 }
                 // the screen: its depths and the visual's format
-                p32(&mut r, 4);
-                p32(&mut r, PF_RGB24);
-                for d in [24u8, 1, 8, 32] {
+                p32(&mut r, depths.len() as u32);
+                p32(&mut r, screen_fmt);
+                for d in depths {
+                    let has = d == vis.depth;
                     p8(&mut r, d);
                     p8(&mut r, 0);
-                    p16(&mut r, if d == 24 { 1 } else { 0 });
+                    p16(&mut r, has as u16);
                     p32(&mut r, 0);
-                    if d == 24 {
+                    if has {
                         p32(&mut r, VISUAL);
-                        p32(&mut r, PF_RGB24);
+                        p32(&mut r, screen_fmt);
                     }
                 }
                 p32(&mut r, 0); // subpixel order unknown
                 self.reply(cid, r);
                 Ok(())
             }
-            2 => Err(err(BAD_MATCH, 0)),
+            2 => {
+                // QueryPictIndexValues: the palette
+                need(rq, 8)?;
+                let vis = crate::visual::get();
+                if g32(rq, 4) != PF_INDEXED || !vis.indexed() {
+                    return Err(err(BAD_MATCH, 0));
+                }
+                let mut r = vec![0u8; 32];
+                s32(&mut r, 8, vis.palette.len() as u32);
+                for (i, &c) in vis.palette.iter().enumerate() {
+                    p32(&mut r, i as u32);
+                    for sh in [16, 8, 0] {
+                        p16(&mut r, ((c >> sh) & 255) as u16 * 0x101);
+                    }
+                    p16(&mut r, 0xffff);
+                }
+                self.reply(cid, r);
+                Ok(())
+            }
             4 => {
                 need(rq, 20)?;
                 let (pid, d, fmt) = (g32(rq, 4), g32(rq, 8), g32(rq, 12));

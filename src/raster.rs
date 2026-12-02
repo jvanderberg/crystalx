@@ -132,6 +132,11 @@ pub fn rop(func: u8, s: u32, d: u32) -> u32 {
     }
 }
 
+/// Where nothing is blended (a palette, a bitmap), a pixel this covered is
+/// drawn. At 50% the thin tops of small round letters vanish ("door"
+/// reads "duur"); at 25% "m" fills in.
+const COVERED: u32 = 96;
+
 #[inline]
 fn lerp_px(s: u32, d: u32, c: u32) -> u32 {
     // per channel: (s * c + d * (255 - c)) / 255
@@ -206,6 +211,7 @@ impl Paint {
             cov,
             dm: depth_mask(dst.depth),
             pm: self.pm & depth_mask(dst.depth),
+            paletted: crate::visual::get().paletted(dst.depth),
         };
         let (pw, ph) = (dst.pw, dst.ph);
         for (y, x0, x1) in spans {
@@ -279,9 +285,11 @@ impl Paint {
             let d = &mut dst.d[row + x as usize];
             if simple_copy && c == 255 {
                 *d = s & k.dm;
-            } else if simple_copy && dst.depth != 1 {
+            } else if simple_copy && dst.depth != 1 && !k.paletted {
+                // anti-aliased, except on a palette, which has no colours
+                // between two others: there coverage over half is all or none
                 *d = lerp_px(s, *d, c) & k.dm;
-            } else if c >= 128 {
+            } else if c >= COVERED {
                 let r = rop(self.func, s, *d);
                 *d = ((r & k.pm) | (*d & !k.pm)) & k.dm;
             }
@@ -295,6 +303,7 @@ struct Ctx<'a> {
     cov: Option<(i32, i32, i32, &'a [u8])>,
     dm: u32,
     pm: u32,
+    paletted: bool,
 }
 
 pub type Pt = (f64, f64);

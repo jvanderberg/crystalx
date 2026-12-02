@@ -114,7 +114,7 @@ Cmd-Q quits, and Cmd-W closes a window.
 
 ## Options
 
-    crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N] [--headless [--size WxH]]
+    crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N] [--depth N] [--headless [--size WxH]]
              [--no-primary] [--no-emulate-middle] [--verbose] [--trace]
 
 | Option | What it does |
@@ -125,6 +125,7 @@ Cmd-Q quits, and Cmd-W closes a window.
 | `--scale N` | Device pixels per X pixel, 1-4. By default it is the largest screen scale, rounded up: 2 on a Retina Mac or other high-density screen |
 | `--headless` | No windows: draw in memory, driven by commands on stdin (see Testing) |
 | `--size WxH` | The headless screen in X pixels (default 1920x1080) |
+| `--depth N` | The screen's depth: 24 (TrueColor, the default), 4 (16 colours) or 2 (four greys); see Small screens |
 | `--no-primary` | Don't copy the PRIMARY selection (what's selected) to the clipboard, only CLIPBOARD |
 | `--no-emulate-middle` | Don't treat Option-click as the middle button (it does on macOS, by default) |
 | `--verbose` | Log clients, font choices, tabs and protocol errors |
@@ -228,9 +229,23 @@ SHA-256 and needs Python's fontTools). The fonts' licence is
   popups appear where the compositor chooses (on macOS crystalX uses the
   position the program gives). Nor does Wayland say where the pointer is
   outside crystalX's windows, so xeyes only follows it over them.
-- **Visuals other than TrueColor at depth 24.** Pixmaps can have any depth
-  RENDER needs (1, 4, 8, 15, 16, 24, 32), but 8-bit pseudo-colour
+- **Visuals besides one per screen.** The screen is TrueColor at depth 24,
+  or with `--depth` a fixed palette (see below). Pixmaps can have any
+  depth RENDER needs (1, 4, 8, 15, 16, 24, 32), but 8-bit pseudo-colour
   programs won't run, and there are no see-through (depth 32) windows.
+
+## Small screens: depths 2 and 4
+
+`--depth 4` makes the screen StaticColor with the 16 VGA colours (in the
+Linux console's order), and `--depth 2` StaticGray with four greys, for
+a display whose framebuffer has room for no more. Colours a program asks
+for get the nearest entry. Images of those depths have 8 bits a pixel.
+Nothing is anti-aliased: a palette has no colours between two others, so
+a pixel is drawn when it is over half covered, and RENDER composites onto
+the screen the same way. `x11.h` programs see no RENDER there and draw
+the plain way.
+
+    crystalx :5 --headless --size 640x480 --scale 1 --depth 4
 
 ## Testing
 
@@ -286,6 +301,7 @@ its own, which go through the same paths as the mouse and keyboard:
 | `font.rs` | The core fonts: the XLFD list, matching, glyphs from the built-in faces |
 | `render.rs` | RENDER, and HIDPI |
 | `keymap.rs`, `colors.rs` | The keyboard map, and colour names |
+| `visual.rs` | The screen's visual: TrueColor, or the palette of depth 2 or 4 |
 | `control.rs`, `png.rs` | The stdin commands, and saving PNGs |
 | `platform.rs` | Where the pointer is outside our windows, and the system's beep (macOS) |
 | `fonts.sh`, `fonts/` | Cuts the built-in faces from DejaVu |
