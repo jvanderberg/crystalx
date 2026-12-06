@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crystalX</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0f1115;
+    color: #eef1f5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #screen {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    outline: none;
+    touch-action: none;
+  }
+  #status {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: rgba(26, 29, 35, 0.94);
+    border: 1px solid #2e3440;
+    font-size: 12px;
+    color: #c8ccd4;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    z-index: 10;
+  }
+  #status.hidden { display: none; }
+  #status button {
+    background: #61afef;
+    color: #0f1115;
+    border: none;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #status button:hover { background: #7fc1ff; }
+</style>
+</head>
+<body>
+<canvas id="screen" tabindex="0"></canvas>
+<div id="status">
+  <span id="status-text">Loading crystalX…</span>
+  <button id="reconnect" style="display:none">Reconnect</button>
+</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
