@@ -4,12 +4,16 @@
 //! frame put on the screen. Shared by both front ends.
 
 use crate::font::FACES;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::raster::Pt;
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::keyboard::ModifiersState;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::window::CursorIcon;
 
 pub const SANS: usize = 0;
@@ -42,8 +46,10 @@ pub struct Glyph {
 /// glyphs outlined one at a time as they are drawn.
 pub struct Kit {
     faces: Vec<fontdue::Font>,
+    #[cfg(not(target_arch = "wasm32"))]
     system: RefCell<Vec<SystemFont>>,
     /// the face for each character the built-in faces don't have
+    #[cfg(not(target_arch = "wasm32"))]
     found: RefCell<HashMap<char, Option<usize>>>,
     cache: RefCell<HashMap<(usize, u32, char), Rc<Glyph>>>,
 }
@@ -51,11 +57,13 @@ pub struct Kit {
 /// A font file of the system's, and which face in it (no data if
 /// unreadable). It is mapped, not read: the pages the glyphs drawn come
 /// from are all of it that is ever in memory.
+#[cfg(not(target_arch = "wasm32"))]
 struct SystemFont {
     file: (PathBuf, u32),
     data: Option<memmap2::Mmap>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SystemFont {
     fn open(file: (PathBuf, u32)) -> SystemFont {
         let f = std::fs::File::open(&file.0);
@@ -113,12 +121,14 @@ impl SystemFont {
 }
 
 /// A glyph's outline as polygons, in pixels with y going down.
+#[cfg(not(target_arch = "wasm32"))]
 struct Outline {
     s: f64,
     polys: Vec<Vec<Pt>>,
     cur: Vec<Pt>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Outline {
     fn pt(&self, x: f32, y: f32) -> Pt {
         (x as f64 * self.s, -y as f64 * self.s)
@@ -152,6 +162,7 @@ impl Outline {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ttf_parser::OutlineBuilder for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.end();
@@ -178,7 +189,14 @@ impl ttf_parser::OutlineBuilder for Outline {
 impl Kit {
     pub fn new() -> Kit {
         let faces = FACES.iter().map(|b| fontdue::Font::from_bytes(*b, fontdue::FontSettings::default()).expect("embedded font")).collect();
-        Kit { faces, system: RefCell::new(Vec::new()), found: RefCell::new(HashMap::new()), cache: RefCell::new(HashMap::new()) }
+        Kit {
+            faces,
+            #[cfg(not(target_arch = "wasm32"))]
+            system: RefCell::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            found: RefCell::new(HashMap::new()),
+            cache: RefCell::new(HashMap::new()),
+        }
     }
 
     /// The face that has c: the one asked for, else another of the same
@@ -188,6 +206,7 @@ impl Kit {
         [face, 4 + style, style, 8 + style, 4, 0].into_iter().find(|&f| self.faces[f].lookup_glyph_index(c) != 0).or_else(|| self.system_face(c))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn system_face(&self, c: char) -> Option<usize> {
         if let Some(&f) = self.found.borrow().get(&c) {
             return f;
@@ -197,8 +216,14 @@ impl Kit {
         f
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn system_face(&self, _c: char) -> Option<usize> {
+        None
+    }
+
     /// A system font already read that has c, else the first of those the
     /// system offers for it that does.
+    #[cfg(not(target_arch = "wasm32"))]
     fn find_system_face(&self, c: char) -> Option<usize> {
         if let Some(i) = self.system.borrow().iter().position(|f| f.has(c)) {
             return Some(i);
@@ -228,7 +253,10 @@ impl Kit {
                 let (m, a) = f.rasterize(c, px);
                 Glyph { adv: m.advance_width, xmin: m.xmin, ymin: m.ymin, w: m.width as i32, h: m.height as i32, a }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             None => self.system.borrow()[face - self.faces.len()].glyph(px, c),
+            #[cfg(target_arch = "wasm32")]
+            None => Glyph { adv: 0.0, xmin: 0, ymin: 0, w: 0, h: 0, a: Vec::new() },
         });
         self.cache.borrow_mut().insert(key, g.clone());
         g
@@ -239,7 +267,10 @@ impl Kit {
         match self.face_for(face, c) {
             Some(f) => match self.faces.get(f) {
                 Some(font) => font.metrics(c, px).advance_width,
+                #[cfg(not(target_arch = "wasm32"))]
                 None => self.system.borrow()[f - self.faces.len()].advance(px, c),
+                #[cfg(target_arch = "wasm32")]
+                None => 0.0,
             },
             None => 0.0,
         }
@@ -430,6 +461,7 @@ pub fn blit(buf: &mut [u32], bw: usize, bh: usize, sf: f64, px: &[u32], cw: i32,
 }
 
 /// The system's cursor nearest a cursor-font glyph.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn cursor_icon(glyph: u16) -> CursorIcon {
     match glyph {
         30 | 34 | 38 | 90 | 130 => CursorIcon::Crosshair,
@@ -454,7 +486,33 @@ pub fn cursor_icon(glyph: u16) -> CursorIcon {
     }
 }
 
+/// The CSS cursor nearest a cursor-font glyph.
+pub fn cursor_css(glyph: u16) -> &'static str {
+    match glyph {
+        30 | 34 | 38 | 90 | 130 => "crosshair",
+        52 => "move",
+        58 => "grab",
+        60 => "pointer",
+        92 => "help",
+        108 => "ew-resize",
+        116 => "ns-resize",
+        70 | 110 => "w-resize",
+        96 | 112 => "e-resize",
+        114 | 138 => "n-resize",
+        16 | 106 => "s-resize",
+        134 => "nw-resize",
+        136 => "ne-resize",
+        12 => "sw-resize",
+        14 => "se-resize",
+        150 => "wait",
+        152 => "text",
+        88 => "not-allowed",
+        _ => "default",
+    }
+}
+
 /// X's modifier bits for the system's.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn mod_bits(m: ModifiersState) -> u16 {
     (m.shift_key() as u16) | (m.control_key() as u16) << 2 | (m.alt_key() as u16) << 3 | (m.super_key() as u16) << 6
 }

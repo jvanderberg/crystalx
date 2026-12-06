@@ -54,7 +54,7 @@ mod imp {
     pub use super::objc::srgb_window;
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
 mod imp {
     pub fn global_pointer() -> Option<(f64, f64)> {
         None
@@ -62,9 +62,17 @@ mod imp {
     pub fn srgb_window(_w: &winit::window::Window) {}
 }
 
+#[cfg(target_arch = "wasm32")]
+mod imp {
+    pub fn global_pointer() -> Option<(f64, f64)> {
+        None
+    }
+}
+
 /// Mark the window's pixels as sRGB, what X programs mean by a colour, so
 /// that the system puts them on the screen as they are, with no colour
 /// conversion of each frame on the CPU.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn srgb_window(w: &winit::window::Window) {
     imp::srgb_window(w)
 }
@@ -113,6 +121,10 @@ pub fn beep() {
         // SAFETY: NSBeep takes nothing and plays the alert sound.
         unsafe { NSBeep() }
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web_host::bell();
+    }
 }
 
 /// Fonts of the system's to draw a character the built-in faces don't
@@ -133,7 +145,7 @@ pub fn fonts_with(_c: char) -> Vec<(std::path::PathBuf, u32)> {
 
 /// Fonts of the system's to draw a character the built-in faces don't
 /// have: file, and face in it, best first.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
 pub fn fonts_with(c: char) -> Vec<(std::path::PathBuf, u32)> {
     // fontconfig's fonts, best for monospace first, asked for once
     static OFFERED: std::sync::OnceLock<Vec<Offered>> = std::sync::OnceLock::new();
@@ -148,7 +160,7 @@ pub fn fonts_with(c: char) -> Vec<(std::path::PathBuf, u32)> {
 
 /// A font fontconfig offers: its file and face, and its characters as
 /// ranges.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_os = "macos"), test)))]
 struct Offered {
     file: (std::path::PathBuf, u32),
     ranges: Vec<(u32, u32)>,
@@ -156,7 +168,7 @@ struct Offered {
 
 /// fc-match -s's fonts (file, index, outline, color and charset, by tabs),
 /// those that can be drawn from outlines.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_os = "macos"), test)))]
 fn parse_offered(text: &str) -> Vec<Offered> {
     let mut v: Vec<Offered> = Vec::new();
     for line in text.lines() {

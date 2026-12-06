@@ -3,29 +3,33 @@
 //! window of the desktop it runs on. See README.md.
 
 mod auth;
-mod colors;
 mod control;
-mod draw;
-mod font;
 mod gui;
-mod keymap;
 mod net;
-mod platform;
-mod png;
-mod proto;
-mod raster;
-mod render;
-mod server;
 mod tabs;
 mod term;
-mod ui;
-mod visual;
-mod window;
-mod xkb;
+#[cfg(unix)]
+mod web_server;
 
-use net::{Msg, Notify};
-use server::Server;
+use crystalx::{keymap, platform, png, proto, server, ui, visual, window};
+use net::{Msg, Notify, Stream};
+use server::{ClientSink, Server};
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
+
+struct NetSink {
+    tx: mpsc::Sender<Vec<u8>>,
+    stream: Stream,
+}
+
+impl ClientSink for NetSink {
+    fn send(&mut self, data: Vec<u8>) -> bool {
+        self.tx.send(data).is_ok()
+    }
+    fn shutdown(&mut self) {
+        self.stream.shutdown();
+    }
+}
 
 pub struct Args {
     pub display: u32,
@@ -33,6 +37,9 @@ pub struct Args {
     pub display_set: bool,
     /// each X window a window of the system, not a tab
     pub windows: bool,
+    pub web: Option<String>,
+    pub web_dir: Option<PathBuf>,
+    pub shell: Option<String>,
     pub tcp: Option<String>,
     pub scale: Option<i32>,
     pub headless: bool,
@@ -43,10 +50,13 @@ pub struct Args {
     pub emulate_middle: bool,
 }
 
-const USAGE: &str = "usage: crystalx [--windows] [:N] [--tcp [ADDR]] [--scale N] [--depth N]
+const USAGE: &str = "usage: crystalx [--windows] [--web [ADDR:PORT]] [:N] [--tcp [ADDR]] [--scale N] [--depth N]
                [--headless [--size WxH]] [--no-primary] [--no-emulate-middle] [--verbose]
   (default)       a window of tabs: terminals, and the X programs run from them
   --windows       just the X server: each X window a window of its own
+  --web [ADDR]    serve crystalX in a browser over HTTP/WebSocket (default 0.0.0.0:8080)
+  --web-dir DIR   serve web assets (index.html, app.js, crystalx.wasm) from DIR
+  --shell PATH    shell executable to spawn in --web terminal tabs (default $SHELL)
   :N              display number: the socket /tmp/.X11-unix/XN (default :1;
                   with tabs, terminals get :N on up and :N itself only if given)
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1);
@@ -66,6 +76,9 @@ fn parse_args() -> Args {
         display: 1,
         display_set: false,
         windows: false,
+        web: None,
+        web_dir: None,
+        shell: None,
         tcp: None,
         scale: None,
         headless: false,
@@ -93,6 +106,25 @@ fn parse_args() -> Args {
                 a.display_set = true;
             }
             "--windows" => a.windows = true,
+            "--web" => {
+                let addr = if i + 1 < v.len() && !v[i + 1].starts_with('-') {
+                    let cand = &v[i + 1];
+                    if cand.starts_with(':') && cand[1..].parse::<u16>().is_ok() {
+                        i += 1;
+                        format!("0.0.0.0{cand}")
+                    } else if cand.contains(':') {
+                        i += 1;
+                        cand.clone()
+                    } else {
+                        "0.0.0.0:8080".into()
+                    }
+                } else {
+                    "0.0.0.0:8080".into()
+                };
+                a.web = Some(addr);
+            }
+            "--web-dir" => a.web_dir = Some(PathBuf::from(next(&mut i).unwrap_or_else(|| die(USAGE)))),
+            "--shell" => a.shell = Some(next(&mut i).unwrap_or_else(|| die(USAGE))),
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--scale" => a.scale = next(&mut i).and_then(|x| x.parse().ok()).filter(|x| (1..=4).contains(x)).or_else(|| die(USAGE)),
             "--depth" => {
@@ -164,7 +196,7 @@ pub fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
         Msg::Accept(serial, stream, display) => match srv.free_client_id() {
             Some(cid) => match net::start(serial, stream, notify.clone()) {
                 Ok((tx, s)) => {
-                    srv.connect(cid, tx, s, display);
+                    srv.connect(cid, Box::new(NetSink { tx, stream: s }), display);
                     srv.conns.insert(serial, cid);
                     if srv.verbose {
                         eprintln!("crystalx: client {cid} connected");
@@ -207,6 +239,27 @@ fn stdin_commands(notify: Notify) {
 
 fn main() {
     let args = parse_args();
+    if let Some(bind) = args.web {
+        #[cfg(unix)]
+        {
+            let cfg = web_server::WebConfig {
+                bind,
+                web_dir: args.web_dir,
+                display_from: if args.display_set { args.display } else { 10 },
+                shell: args.shell,
+                verbose: args.verbose,
+            };
+            if let Err(e) = web_server::run(cfg) {
+                die::<()>(&format!("crystalx: web server: {e}"));
+            }
+            return;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = bind;
+            die::<()>("crystalx: --web is only supported on Unix systems");
+        }
+    }
     if args.headless {
         let (tx, rx) = mpsc::channel::<Msg>();
         let tx = Mutex::new(tx);

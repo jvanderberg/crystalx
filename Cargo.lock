@@ -299,10 +299,19 @@ dependencies = [
  "alacritty_terminal",
  "arboard",
  "fontdue",
+ "libc",
  "memmap2",
  "softbuffer",
  "ttf-parser",
+ "vte",
  "winit",
+]
+
+[[package]]
+name = "crystalx-wasm"
+version = "0.1.0"
+dependencies = [
+ "crystalx",
 ]
 
 [[package]]

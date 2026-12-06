@@ -5,7 +5,6 @@
 
 use crate::draw::Gc;
 use crate::font::{Catalog, Font};
-use crate::net::Stream;
 use crate::proto::*;
 use crate::raster::{Pix, PixRef};
 use crate::render::{GlyphSet, Picture};
@@ -14,14 +13,19 @@ use crate::xkb::{Bell, XkbClient};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+/// Transport sink for one X11 client connection.
+pub trait ClientSink {
+    fn send(&mut self, data: Vec<u8>) -> bool;
+    fn shutdown(&mut self);
+}
 
 pub struct Client {
     pub id: u32,
     pub out: Vec<u8>,
-    pub tx: Sender<Vec<u8>>,
-    pub stream: Stream,
+    pub sink: Box<dyn ClientSink>,
     pub inbuf: Vec<u8>,
     pub seq: u16,
     pub setup: bool,
@@ -67,7 +71,10 @@ pub struct Server {
     pub screen_h: i32,
     pub mm_w: i32,
     pub mm_h: i32,
+    #[cfg(not(target_arch = "wasm32"))]
     start: Instant,
+    #[cfg(target_arch = "wasm32")]
+    start_ms: f64,
     pub clients: HashMap<u32, Client>,
     /// connection serial numbers to client numbers
     pub conns: HashMap<u64, u32>,
@@ -123,7 +130,10 @@ impl Server {
             screen_h: screen.1,
             mm_w: mm.0,
             mm_h: mm.1,
+            #[cfg(not(target_arch = "wasm32"))]
             start: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            start_ms: crate::web_host::now_ms(),
             clients: HashMap::new(),
             conns: HashMap::new(),
             atoms: Vec::new(),
@@ -171,19 +181,25 @@ impl Server {
     }
 
     pub fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_millis() as u32
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (crate::web_host::now_ms() - self.start_ms) as u32
+        }
     }
 
     // ---- clients ----
 
-    pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream, display: u32) {
+    pub fn connect(&mut self, cid: u32, sink: Box<dyn ClientSink>, display: u32) {
         self.clients.insert(
             cid,
             Client {
                 id: cid,
                 out: Vec::new(),
-                tx,
-                stream,
+                sink,
                 inbuf: Vec::new(),
                 seq: 0,
                 setup: false,
@@ -397,7 +413,7 @@ impl Server {
         for c in self.clients.values_mut() {
             if !c.out.is_empty() {
                 let out = std::mem::take(&mut c.out);
-                if c.tx.send(out).is_err() {
+                if !c.sink.send(out) {
                     dead.push(c.id);
                 }
             }
@@ -408,10 +424,12 @@ impl Server {
     }
 
     pub fn close_client(&mut self, cid: u32) {
-        let Some(c) = self.clients.remove(&cid) else { return };
+        let Some(mut c) = self.clients.remove(&cid) else { return };
         self.conns.retain(|_, x| *x != cid);
-        let _ = c.tx.send(c.out);
-        c.stream.shutdown();
+        if !c.out.is_empty() {
+            let _ = c.sink.send(c.out);
+        }
+        c.sink.shutdown();
         if self.verbose {
             eprintln!("crystalx: client {} gone", cid);
         }
