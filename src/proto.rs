@@ -182,8 +182,12 @@ pub const EXT_BIGREQ: u8 = 128;
 pub const EXT_RENDER: u8 = 129;
 pub const EXT_HIDPI: u8 = 130;
 pub const EXT_XKB: u8 = 131;
+pub const EXT_COMPRESS: u8 = 132;
+pub const EXT_INDEXED: u8 = 133;
 pub const RENDER_FIRST_ERROR: u8 = 140;
 pub const XKB_FIRST_ERROR: u8 = 145;
+/// INDEXED-IMAGE's one error, BadPalette
+pub const INDEXED_FIRST_ERROR: u8 = 146;
 pub const XKB_FIRST_EVENT: u8 = 64;
 
 pub const MAX_REQ_WORDS: u32 = 65535;

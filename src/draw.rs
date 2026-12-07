@@ -79,6 +79,15 @@ impl Gc {
 
 type P = (f64, f64);
 
+/// w x h X pixels, row by row, to go at (x, y).
+pub struct XImage {
+    pub px: Vec<u32>,
+    pub w: i32,
+    pub h: i32,
+    pub x: i32,
+    pub y: i32,
+}
+
 impl Server {
     fn set_gc_values(&mut self, gc: &mut Gc, mask: u32, vals: &[u8]) -> XRes {
         let mut i = 0;
@@ -148,7 +157,7 @@ impl Server {
         Err(err(BAD_DRAWABLE, id))
     }
 
-    fn gc(&self, id: u32) -> Result<Gc, XErr> {
+    pub fn gc(&self, id: u32) -> Result<Gc, XErr> {
         self.gcs.get(&id).cloned().ok_or(err(BAD_GC, id))
     }
 
@@ -656,6 +665,14 @@ impl Server {
             }
             _ => return Err(err(BAD_MATCH, 0)),
         }
+        self.draw_pixels(&pix, win, &gc, XImage { px: img, w, h, x: dx, y: dy });
+        Ok(())
+    }
+
+    /// Draw X pixels on a drawable through gc, as PutImage does
+    /// (INDEXED-IMAGE's PutImage too).
+    pub fn draw_pixels(&mut self, pix: &PixRef, win: Option<u32>, gc: &Gc, image: XImage) {
+        let XImage { px: img, w, h, x: dx, y: dy } = image;
         // up to device resolution, each X pixel a square
         let s = self.scale;
         let (iw, ih) = (w * s, h * s);
@@ -667,7 +684,7 @@ impl Server {
                 row[x as usize] = src[(x / s) as usize];
             }
         }
-        let mut paint = self.paint_of(&gc);
+        let mut paint = self.paint_of(gc);
         paint.src = Src::Img { d: Rc::new(big), w: iw, h: ih, x0: dx * s, y0: dy * s };
         let (pw, ph) = {
             let p = pix.borrow();
@@ -680,8 +697,7 @@ impl Server {
         } else {
             Vec::new()
         };
-        self.paint_spans(&pix, win, paint, &spans);
-        Ok(())
+        self.paint_spans(pix, win, paint, &spans);
     }
 
     fn get_image(&mut self, cid: u32, rq: &[u8]) -> XRes {

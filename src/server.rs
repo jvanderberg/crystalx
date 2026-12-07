@@ -9,6 +9,7 @@ use crate::proto::*;
 use crate::raster::{Pix, PixRef};
 use crate::render::{GlyphSet, Picture};
 use crate::window::{Cursor, Input, Win};
+use crate::xext::decompress;
 use crate::xkb::{Bell, XkbClient};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,9 @@ pub struct Client {
     pub seq: u16,
     pub setup: bool,
     pub bigreq: bool,
+    /// it came over a network (TCP, or a browser's link to the machine it
+    /// runs on), so COMPRESS-REQUESTS is worth its time
+    pub remote: bool,
     /// the display number it connected to (each terminal tab has its own)
     pub display: u32,
     pub xkb: XkbClient,
@@ -88,6 +92,8 @@ pub struct Server {
     pub colormaps: HashSet<u32>,
     pub pictures: HashMap<u32, Picture>,
     pub glyphsets: HashMap<u32, Rc<RefCell<GlyphSet>>>,
+    /// INDEXED-IMAGE's palettes: pixel values, by index
+    pub palettes: HashMap<u32, Vec<u32>>,
     pub sels: HashMap<u32, Sel>,
     pub cat: Catalog,
     pub fe: Vec<FeCmd>,
@@ -146,6 +152,7 @@ impl Server {
             colormaps: HashSet::new(),
             pictures: HashMap::new(),
             glyphsets: HashMap::new(),
+            palettes: HashMap::new(),
             sels: HashMap::new(),
             cat: Catalog::new(),
             fe: Vec::new(),
@@ -193,7 +200,7 @@ impl Server {
 
     // ---- clients ----
 
-    pub fn connect(&mut self, cid: u32, sink: Box<dyn ClientSink>, display: u32) {
+    pub fn connect(&mut self, cid: u32, sink: Box<dyn ClientSink>, display: u32, remote: bool) {
         self.clients.insert(
             cid,
             Client {
@@ -204,6 +211,7 @@ impl Server {
                 seq: 0,
                 setup: false,
                 bigreq: false,
+                remote,
                 display,
                 xkb: XkbClient::default(),
             },
@@ -244,9 +252,22 @@ impl Server {
                 }
             }
         }
+        let Some(n) = self.requests(cid, &buf[pos..], false) else { return };
+        pos += n;
+        if let Some(c) = self.clients.get_mut(&cid) {
+            buf.drain(..pos);
+            c.inbuf = buf;
+        }
+    }
+
+    /// Handle the whole requests at the start of b: the bytes they took, or
+    /// None if the client is gone. inner: b is what a COMPRESS-REQUESTS
+    /// request held, which has to be whole requests, none compressed again.
+    fn requests(&mut self, cid: u32, b: &[u8], inner: bool) -> Option<usize> {
+        let mut pos = 0;
         loop {
-            let Some(c) = self.clients.get(&cid) else { return };
-            let b = &buf[pos..];
+            let c = self.clients.get(&cid)?;
+            let b = &b[pos..];
             if b.len() < 4 {
                 break;
             }
@@ -256,7 +277,7 @@ impl Server {
                 if !c.bigreq {
                     // a zero length without BIG-REQUESTS: a broken client
                     self.close_client(cid);
-                    return;
+                    return None;
                 }
                 if b.len() < 8 {
                     break;
@@ -265,7 +286,7 @@ impl Server {
                 hdr = 8;
                 if len < 8 || len > MAX_BIGREQ_WORDS as usize * 4 {
                     self.close_client(cid);
-                    return;
+                    return None;
                 }
             }
             if b.len() < len {
@@ -276,14 +297,33 @@ impl Server {
             rq.extend_from_slice(&b[0..4]);
             rq.extend_from_slice(&b[hdr..len]);
             pos += len;
+            if rq[0] == EXT_COMPRESS && rq[1] == 1 && c.remote {
+                // Compressed: the requests in it, each with its own
+                // sequence number; it has none itself. Anything wrong with
+                // it leaves the stream unreadable, so the client goes.
+                let inside = if inner { None } else { decompress(&rq) };
+                let Some(inside) = inside else {
+                    if self.verbose {
+                        eprintln!("crystalx: client {cid}: a COMPRESS-REQUESTS request that doesn't decompress");
+                    }
+                    self.close_client(cid);
+                    return None;
+                };
+                let used = self.requests(cid, &inside, true)?;
+                if used != inside.len() {
+                    if self.verbose {
+                        eprintln!("crystalx: client {cid}: a COMPRESS-REQUESTS request ends in the middle of one");
+                    }
+                    self.close_client(cid);
+                    return None;
+                }
+                continue;
+            }
             let c = self.clients.get_mut(&cid).unwrap();
             c.seq = c.seq.wrapping_add(1);
             self.request(cid, &rq);
         }
-        if let Some(c) = self.clients.get_mut(&cid) {
-            buf.drain(..pos);
-            c.inbuf = buf;
-        }
+        Some(pos)
     }
 
     /// The connection set-up: the bytes it took, or None if it isn't all
@@ -464,6 +504,7 @@ impl Server {
         self.colormaps.retain(|id| !mine(id));
         self.pictures.retain(|id, _| !mine(id));
         self.glyphsets.retain(|id, _| !mine(id));
+        self.palettes.retain(|id, _| !mine(id));
         self.sels.retain(|_, s| s.client != cid);
         if self.input.frozen.is_some() && self.input.grab.is_none() {
             self.thaw();
@@ -530,6 +571,7 @@ impl Server {
             || self.colormaps.contains(&id)
             || self.pictures.contains_key(&id)
             || self.glyphsets.contains_key(&id)
+            || self.palettes.contains_key(&id)
     }
 
     // ---- dispatch ----
@@ -575,6 +617,8 @@ impl Server {
             EXT_RENDER => self.render_request(cid, rq),
             EXT_HIDPI => self.hidpi_request(cid, rq),
             EXT_XKB => self.xkb_request(cid, rq),
+            EXT_COMPRESS if self.clients.get(&cid).is_some_and(|c| c.remote) => self.compress_request(cid, rq),
+            EXT_INDEXED => self.indexed_request(cid, rq),
             _ => Err(err(BAD_REQUEST, 0)),
         };
         if let Err(e) = r {
@@ -590,12 +634,17 @@ impl Server {
     fn query_extension(&mut self, cid: u32, rq: &[u8]) -> XRes {
         need(rq, 8)?;
         let name = latin1(rq, 8, g16(rq, 4) as usize);
+        let remote = self.clients.get(&cid).is_some_and(|c| c.remote);
         let mut r = vec![0u8; 32];
         let (present, major, ev, er) = match name.as_str() {
             "BIG-REQUESTS" => (1, EXT_BIGREQ, 0, 0),
             "RENDER" => (1, EXT_RENDER, 0, RENDER_FIRST_ERROR),
             "HIDPI" => (1, EXT_HIDPI, 0, 0),
             "XKEYBOARD" => (1, EXT_XKB, XKB_FIRST_EVENT, XKB_FIRST_ERROR),
+            // only where the bytes cross a network: on this machine,
+            // compressing them would only cost time
+            "COMPRESS-REQUESTS" if remote => (1, EXT_COMPRESS, 0, 0),
+            "INDEXED-IMAGE" => (1, EXT_INDEXED, 0, INDEXED_FIRST_ERROR),
             _ => (0, 0, 0, 0),
         };
         r[8] = present;
@@ -607,7 +656,10 @@ impl Server {
     }
 
     fn list_extensions(&mut self, cid: u32) -> XRes {
-        let names = ["BIG-REQUESTS", "RENDER", "HIDPI", "XKEYBOARD"];
+        let mut names = vec!["BIG-REQUESTS", "RENDER", "HIDPI", "XKEYBOARD", "INDEXED-IMAGE"];
+        if self.clients.get(&cid).is_some_and(|c| c.remote) {
+            names.push("COMPRESS-REQUESTS");
+        }
         let mut r = vec![0u8; 32];
         r[1] = names.len() as u8;
         for n in names {
