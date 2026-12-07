@@ -615,8 +615,14 @@ impl Server {
             return Ok(());
         }
         let data = &rq[24..];
+        // every format has at least a bit a pixel: check that before
+        // making room for the image, which a bad width and height could
+        // make huge
+        if w as usize * h as usize > data.len() * 8 {
+            return Err(err(BAD_LENGTH, 0));
+        }
         // the image in X pixels
-        let mut img = vec![0u32; (w * h) as usize];
+        let mut img = vec![0u32; w as usize * h as usize];
         let bit_rows = |pad: i32| pad4(((w + pad + 7) / 8) as usize);
         match (format, depth) {
             (0, 1) | (1, 1) | (2, 1) => {

@@ -53,7 +53,8 @@ pub fn decompress(rq: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let (n, clen) = (g32(rq, 8) as usize, g32(rq, 12) as usize);
-    if n > MAX_INSIDE || 16 + clen > rq.len() {
+    // (rq.len() - 16, not 16 + clen: that overflows a 32-bit usize)
+    if n > MAX_INSIDE || clen > rq.len() - 16 {
         return None;
     }
     let mut out = vec![0u8; n];
@@ -100,6 +101,9 @@ impl Server {
                 }
                 if !self.palettes.contains_key(&id) {
                     self.new_id(cid, id)?;
+                } else if id >> CLIENT_SHIFT != cid {
+                    // only its own client changes a palette
+                    return Err(err(BAD_ACCESS, id));
                 }
                 let entries = (0..n).map(|i| g32(rq, 8 + 4 * i)).collect();
                 self.palettes.insert(id, entries);
@@ -184,5 +188,8 @@ mod tests {
         assert!(decompress(&rq).is_none());
         let rq = compressed(&inside);
         assert!(decompress(&rq[..rq.len() - 1]).is_none());
+        let mut rq = compressed(&inside);
+        rq[12..16].copy_from_slice(&0xffff_fff0u32.to_le_bytes()); // past the end, by far
+        assert!(decompress(&rq).is_none());
     }
 }
