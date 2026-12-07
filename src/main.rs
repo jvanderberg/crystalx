@@ -194,16 +194,19 @@ pub fn start(args: &Args, scale: i32, screen: (i32, i32), notify: Notify, listen
 pub fn handle(srv: &mut Server, msg: Msg, notify: &Notify) -> bool {
     match msg {
         Msg::Accept(serial, stream, display) => match srv.free_client_id() {
-            Some(cid) => match net::start(serial, stream, notify.clone()) {
-                Ok((tx, s)) => {
-                    srv.connect(cid, Box::new(NetSink { tx, stream: s }), display);
-                    srv.conns.insert(serial, cid);
-                    if srv.verbose {
-                        eprintln!("crystalx: client {cid} connected");
+            Some(cid) => {
+                let remote = stream.remote();
+                match net::start(serial, stream, notify.clone()) {
+                    Ok((tx, s)) => {
+                        srv.connect(cid, Box::new(NetSink { tx, stream: s }), display, remote);
+                        srv.conns.insert(serial, cid);
+                        if srv.verbose {
+                            eprintln!("crystalx: client {cid} connected");
+                        }
                     }
+                    Err(e) => eprintln!("crystalx: {e}"),
                 }
-                Err(e) => eprintln!("crystalx: {e}"),
-            },
+            }
             None => eprintln!("crystalx: too many clients"),
         },
         Msg::Data(serial, b) => {

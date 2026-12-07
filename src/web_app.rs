@@ -301,7 +301,9 @@ impl WebApp {
             S_X11_OPEN => {
                 let (Some(conn_id), Some(display)) = (read_u32(msg, 1), read_u32(msg, 5)) else { return };
                 if let Some(cid) = self.srv.free_client_id() {
-                    self.srv.connect(cid, Box::new(WasmSink { conn_id }), display);
+                    // X clients reach the browser over the network, through the
+                    // machine that serves the page
+                    self.srv.connect(cid, Box::new(WasmSink { conn_id }), display, true);
                     self.srv.conns.insert(conn_id as u64, cid);
                 } else {
                     web_host::ws_send(&msg_u32(C_X11_CLOSE, conn_id));

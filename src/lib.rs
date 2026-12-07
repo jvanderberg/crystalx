@@ -19,4 +19,5 @@ pub mod web_host;
 pub mod web_proto;
 pub mod web_term;
 pub mod window;
+pub mod xext;
 pub mod xkb;

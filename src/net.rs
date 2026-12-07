@@ -20,6 +20,20 @@ pub enum Stream {
 }
 
 impl Stream {
+    /// From another machine: TCP, from an address that isn't this one (an
+    /// IPv4 one mapped into IPv6 too, as a dual-stack listener gives it).
+    /// A tunnel, such as ssh's, arrives from this machine and counts as
+    /// local.
+    pub fn remote(&self) -> bool {
+        match self {
+            Stream::Tcp(s) => s
+                .peer_addr()
+                .map_or(true, |a| !a.ip().to_canonical().is_loopback()),
+            #[cfg(unix)]
+            Stream::Unix(_) => false,
+        }
+    }
+
     fn try_clone(&self) -> io::Result<Stream> {
         Ok(match self {
             Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),

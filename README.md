@@ -188,6 +188,31 @@ change, and keep measuring and positioning in X pixels. On any other
 server the extension isn't there and nothing changes. `X11_HIDPI=0`
 turns it off, for comparison.
 
+## Fewer bytes for programs far away
+
+A program on another machine, such as a small board on Wi-Fi or one
+reached through the browser, sends its pictures over a slow link. Two
+more extensions of crystalX's own cut what that costs. There is nothing
+like them in X today: the old LBX was dropped from X.Org in 2007. Each
+is used only when QueryExtension finds it, so a program that knows them
+works with any other X server too, and one that doesn't is unaffected.
+`src/xext.rs` describes them byte by byte.
+
+- **INDEXED-IMAGE** keeps palettes of up to 256 pixel values that the
+  client names (SetPalette, FreePalette). Its PutImage sends a byte per
+  pixel that picks from one: a quarter of a TrueColor image, for a
+  program that draws in 256 colours anyway. The pixels are drawn as an
+  ordinary PutImage draws them.
+- **COMPRESS-REQUESTS** has one request, Compressed, holding whole
+  ordinary requests as one LZ4 block. Each request inside is handled as
+  if it had come on its own, with its own sequence number. It is offered
+  only to clients on another machine (TCP from elsewhere, and every
+  client in the browser), since locally it would cost more than it saves.
+
+`x11.h` uses INDEXED-IMAGE for `x_image8`, and COMPRESS-REQUESTS when a
+program defines `X11_LZ4`. A Doom frame from the board is 256 KB of
+pixels, 64 KB of indices, and about 20 KB once compressed.
+
 ## Fonts
 
 The core fonts are made from twelve DejaVu faces built in: Sans, Sans
@@ -220,7 +245,8 @@ SHA-256 and needs Python's fontTools). The fonts' licence is
 - **Window managers.** The desktop is the window manager. X window
   managers, reparenting into frames and `_NET_WM` hints other than size
   limits and the title aren't supported.
-- **Extensions besides RENDER, BIG-REQUESTS and HIDPI.** No XKB,
+- **Extensions besides RENDER, BIG-REQUESTS and crystalX's own** (HIDPI,
+  INDEXED-IMAGE, COMPRESS-REQUESTS). No XKB,
   XInput, MIT-SHM, Composite, GLX or XRandR. GTK and Qt programs, which
   need several of these, won't start.
 - **Keyboard layouts besides US**, and input methods.
@@ -300,6 +326,7 @@ its own, which go through the same paths as the mouse and keyboard:
 | `raster.rs` | The rasteriser: spans, raster ops, clipping, polygons, anti-aliasing, strokes, arcs |
 | `font.rs` | The core fonts: the XLFD list, matching, glyphs from the built-in faces |
 | `render.rs` | RENDER, and HIDPI |
+| `xext.rs` | INDEXED-IMAGE and COMPRESS-REQUESTS |
 | `keymap.rs`, `colors.rs` | The keyboard map, and colour names |
 | `visual.rs` | The screen's visual: TrueColor, or the palette of depth 2 or 4 |
 | `control.rs`, `png.rs` | The stdin commands, and saving PNGs |
@@ -310,4 +337,4 @@ its own, which go through the same paths as the mouse and keyboard:
 
 MIT (`LICENSE`). The built-in DejaVu fonts have their own free licence
 (`fonts/LICENSE`), and `src/rgb.txt` comes from X.Org under its MIT-style
-licence.
+licence. LZ4 decompression is the `lz4_flex` crate (MIT).

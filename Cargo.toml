@@ -14,7 +14,13 @@ description = "A small, portable X11 server that shows X windows as native deskt
 # loaded when it starts, and nothing needs to be installed to build it.
 [dependencies]
 fontdue = "0.9"
+# COMPRESS-REQUESTS: LZ4 blocks from clients far away (src/xext.rs)
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-decode"] }
 vte = "0.15"
+
+[dev-dependencies]
+# the tests make LZ4 blocks to decompress
+lz4_flex = "0.14.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
