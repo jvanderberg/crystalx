@@ -1,33 +1,29 @@
 // SPDX-License-Identifier: MIT
-//! The tabbed crystalX front end for WebAssembly: terminals and X11 windows
-//! side by side in one `<canvas>`, speaking the binary WebSocket protocol
-//! (`web_proto`) back to the device daemon (`crystalx --web`).
+//! Chrome-free multi-surface crystalX front end for WebAssembly.
+//!
+//! Surface `0` (`TERM_SURFACE`) renders the terminal edge-to-edge; each
+//! top-level X11 window gets its own surface id (`win_id != 0`) so the browser
+//! host (`web/app.js`) can present terminals and X11 apps in native browser
+//! tabs without any in-canvas tab bar.
 
 use crate::keymap;
 use crate::proto::ROOT;
 use crate::server::{ClientSink, FeCmd, Server};
-use crate::ui::{self, Canvas, Kit, MONO, SANS, SANS_BOLD, WHEEL_STEP};
+use crate::ui::{self, Canvas, Kit, SANS, WHEEL_STEP};
 use crate::web_host;
 use crate::web_proto::*;
 use crate::web_term::{CellSize, WebTerm, BG as TERM_BG, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
 use crate::window::Cursor;
 use std::collections::HashMap;
 
-const BAR: f64 = 36.0;
+pub const TERM_SURFACE: u32 = 0;
+
 const PAD: f64 = 6.0;
 const FONT_PT: f32 = 13.0;
+const TERM_ID: u32 = 1;
 
-const BAR_BG: u32 = 0x0f1115;
-const TAB_BG: u32 = 0x1a1d23;
-const TAB_HOVER: u32 = 0x252933;
 const X_BG: u32 = 0x0d0f12;
 const DIM_TEXT: u32 = 0x8f98a8;
-const TEXT: u32 = 0xeef1f5;
-const GROUP: [u32; 6] = [0x61afef, 0x98c379, 0xe5c07b, 0xc678dd, 0x56b6c2, 0xe06c75];
-
-fn group_color(g: u64) -> u32 {
-    GROUP[(g.wrapping_sub(1) as usize) % GROUP.len()]
-}
 
 fn mod_bits(m: u8) -> u16 {
     ((m & MOD_SHIFT) != 0) as u16
@@ -52,67 +48,97 @@ impl ClientSink for WasmSink {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum Kind {
-    Term { term_id: u32, term: WebTerm },
-    X(u32),
+struct SurfaceBuf {
+    logical_w: f64,
+    logical_h: f64,
+    frame: Vec<u32>,
+    rgba: Vec<u8>,
+    frame_size: (i32, i32),
+    dirty: bool,
 }
 
-struct Tab {
-    id: u64,
-    kind: Kind,
-    group: u64,
-    display: Option<u32>,
+impl SurfaceBuf {
+    fn new(w: f64, h: f64) -> Self {
+        SurfaceBuf {
+            logical_w: w.max(320.0),
+            logical_h: h.max(200.0),
+            frame: Vec::new(),
+            rgba: Vec::new(),
+            frame_size: (0, 0),
+            dirty: true,
+        }
+    }
+
+    fn finish_rgba(&mut self, frame: Vec<u32>, fw: i32, fh: i32) {
+        self.rgba.resize(frame.len() * 4, 255);
+        for (i, &px) in frame.iter().enumerate() {
+            let o = i * 4;
+            self.rgba[o] = (px >> 16) as u8;
+            self.rgba[o + 1] = (px >> 8) as u8;
+            self.rgba[o + 2] = px as u8;
+            self.rgba[o + 3] = 255;
+        }
+        self.frame = frame;
+        self.frame_size = (fw, fh);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Over {
+enum XOver {
     Nothing,
-    Bar,
-    Term,
     X(u32),
-    XRoot,
+    Root,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum BarHit {
-    Nothing,
-    Tab(usize),
-    Close(usize),
-    Plus,
+struct XSurface {
+    fb: SurfaceBuf,
+    focused: bool,
+    ptr: (f64, f64),
+    over: XOver,
+    pressed: Option<XOver>,
+    scroll: (f64, f64),
+    cursor_css: String,
+    key_top: u32,
+}
+
+impl XSurface {
+    fn new(top: u32, w: f64, h: f64) -> Self {
+        XSurface {
+            fb: SurfaceBuf::new(w, h),
+            focused: false,
+            ptr: (0.0, 0.0),
+            over: XOver::Nothing,
+            pressed: None,
+            scroll: (0.0, 0.0),
+            cursor_css: "default".into(),
+            key_top: top,
+        }
+    }
 }
 
 pub struct WebApp {
     srv: Server,
     kit: Kit,
     cell: CellSize,
-    logical_w: f64,
-    logical_h: f64,
     scale: i32,
-    tabs: Vec<Tab>,
-    active: usize,
-    next_id: u64,
-    next_term_id: u32,
-    /// display number -> tab id
-    displays: HashMap<u32, u64>,
-    /// dialogs (window id, owning tab id)
-    dialogs: Vec<(u32, u64)>,
-    overlays: Vec<u32>,
-    key_top: HashMap<u64, u32>,
-    frame: Vec<u32>,
-    rgba: Vec<u8>,
-    frame_size: (i32, i32),
-    dirty: bool,
-    focused: bool,
+    term: Option<WebTerm>,
+    term_fb: SurfaceBuf,
+    term_focused: bool,
+    term_ptr: (f64, f64),
+    term_pressed: bool,
+    term_cursor_css: String,
+    term_display: Option<u32>,
+    x_surfaces: HashMap<u32, XSurface>,
+    /// dialogs: (dialog window id, owning top-level window id)
+    dialogs: Vec<(u32, u32)>,
+    /// override-redirect overlays: (overlay window id, owning top-level window id)
+    overlays: Vec<(u32, u32)>,
+    focused_x: Option<u32>,
+    last_x_surface: Option<u32>,
     mods: u8,
-    ptr: (f64, f64),
-    over: Over,
-    pressed: Option<Over>,
-    hover_bar: BarHit,
-    scroll: (f64, f64),
-    cursor_css: String,
     host_label: String,
     connected: bool,
+    session_ended: bool,
 }
 
 impl WebApp {
@@ -130,44 +156,33 @@ impl WebApp {
             srv,
             kit,
             cell,
-            logical_w,
-            logical_h,
             scale,
-            tabs: Vec::new(),
-            active: 0,
-            next_id: 1,
-            next_term_id: 1,
-            displays: HashMap::new(),
+            term: None,
+            term_fb: SurfaceBuf::new(logical_w, logical_h),
+            term_focused: true,
+            term_ptr: (0.0, 0.0),
+            term_pressed: false,
+            term_cursor_css: "default".into(),
+            term_display: None,
+            x_surfaces: HashMap::new(),
             dialogs: Vec::new(),
             overlays: Vec::new(),
-            key_top: HashMap::new(),
-            frame: Vec::new(),
-            rgba: Vec::new(),
-            frame_size: (0, 0),
-            dirty: true,
-            focused: true,
+            focused_x: None,
+            last_x_surface: None,
             mods: 0,
-            ptr: (0.0, 0.0),
-            over: Over::Nothing,
-            pressed: None,
-            hover_bar: BarHit::Nothing,
-            scroll: (0.0, 0.0),
-            cursor_css: "default".into(),
             host_label: "device".into(),
             connected: false,
+            session_ended: false,
         }
     }
 
-    pub fn resize(&mut self, logical_w: f64, logical_h: f64, _scale: i32) {
-        let logical_w = logical_w.max(320.0);
-        let logical_h = logical_h.max(200.0);
-        if (logical_w - self.logical_w).abs() < 0.5 && (logical_h - self.logical_h).abs() < 0.5 {
-            return;
+    fn update_root_screen(&mut self) {
+        let mut sw = self.term_fb.logical_w.round() as i32;
+        let mut sh = self.term_fb.logical_h.round() as i32;
+        for s in self.x_surfaces.values() {
+            sw = sw.max(s.fb.logical_w.round() as i32);
+            sh = sh.max(s.fb.logical_h.round() as i32);
         }
-        self.logical_w = logical_w;
-        self.logical_h = logical_h;
-        let sw = logical_w.round() as i32;
-        let sh = logical_h.round() as i32;
         self.srv.screen_w = sw;
         self.srv.screen_h = sh;
         self.srv.mm_w = sw * 254 / 960;
@@ -176,64 +191,123 @@ impl WebApp {
             root.w = sw;
             root.h = sh;
         }
-        self.relayout();
     }
 
     fn term_grid(&self) -> (usize, usize) {
         let s = self.scale as f64;
-        let tw = ((self.logical_w - 2.0 * PAD) * s).max(1.0) as i32;
-        let th = ((self.logical_h - BAR - 2.0 * PAD) * s).max(1.0) as i32;
+        let tw = ((self.term_fb.logical_w - 2.0 * PAD) * s).max(1.0) as i32;
+        let th = ((self.term_fb.logical_h - 2.0 * PAD) * s).max(1.0) as i32;
         ((tw / self.cell.w).max(2) as usize, (th / self.cell.h).max(1) as usize)
     }
 
-    fn tab_index(&self, id: u64) -> Option<usize> {
-        self.tabs.iter().position(|t| t.id == id)
-    }
-
-    fn tab_of_top(&self, top: u32) -> Option<usize> {
-        self.tabs.iter().position(|t| matches!(t.kind, Kind::X(w) if w == top))
-    }
-
-    fn tab_of_term(&self, term_id: u32) -> Option<usize> {
-        self.tabs.iter().position(|t| matches!(t.kind, Kind::Term { term_id: tid, .. } if tid == term_id))
-    }
-
-    fn title_of(&self, t: &Tab) -> String {
-        match &t.kind {
-            Kind::Term { term, .. } => term.title().to_string(),
-            Kind::X(w) => {
-                let t = self.srv.title(*w);
-                if t.is_empty() { "X11".into() } else { t }
-            }
+    fn x_title(&self, top: u32) -> String {
+        let t = self.srv.title(top);
+        if t.is_empty() {
+            "X11".into()
+        } else {
+            t
         }
     }
 
-    pub fn open_terminal(&mut self) {
-        if !self.connected {
+    fn open_terminal(&mut self) {
+        if !self.connected || self.term.is_some() {
             return;
         }
         let (cols, rows) = self.term_grid();
-        let term_id = self.next_term_id;
-        self.next_term_id += 1;
         let mut term = WebTerm::new(cols, rows);
         term.set_title(self.host_label.clone());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            kind: Kind::Term { term_id, term },
-            group: id,
-            display: None,
-        });
-        let idx = self.tabs.len() - 1;
-        self.activate(idx);
-        web_host::ws_send(&msg_u32_u16_u16(C_OPEN_TERM, term_id, cols as u16, rows as u16));
-        self.dirty = true;
+        let title = term.title().to_string();
+        self.term = Some(term);
+        self.session_ended = false;
+        self.term_fb.dirty = true;
+        web_host::surface_title(TERM_SURFACE, &title);
+        self.update_term_cursor();
+        web_host::ws_send(&msg_u32_u16_u16(C_OPEN_TERM, TERM_ID, cols as u16, rows as u16));
+    }
+
+    pub fn resize_surface(&mut self, sid: u32, logical_w: f64, logical_h: f64) {
+        let logical_w = logical_w.max(320.0);
+        let logical_h = logical_h.max(200.0);
+        if sid == TERM_SURFACE {
+            if (logical_w - self.term_fb.logical_w).abs() < 0.5
+                && (logical_h - self.term_fb.logical_h).abs() < 0.5
+            {
+                return;
+            }
+            self.term_fb.logical_w = logical_w;
+            self.term_fb.logical_h = logical_h;
+            self.update_root_screen();
+            let (cols, rows) = self.term_grid();
+            if let Some(term) = self.term.as_mut() {
+                if term.cols() != cols || term.rows() != rows {
+                    term.resize(cols, rows);
+                    web_host::ws_send(&msg_u32_u16_u16(
+                        C_TERM_RESIZE,
+                        TERM_ID,
+                        cols as u16,
+                        rows as u16,
+                    ));
+                }
+            }
+            self.term_fb.dirty = true;
+            return;
+        }
+
+        let changed = match self.x_surfaces.get_mut(&sid) {
+            Some(s) => {
+                if (logical_w - s.fb.logical_w).abs() < 0.5
+                    && (logical_h - s.fb.logical_h).abs() < 0.5
+                {
+                    false
+                } else {
+                    s.fb.logical_w = logical_w;
+                    s.fb.logical_h = logical_h;
+                    s.fb.dirty = true;
+                    true
+                }
+            }
+            None => return,
+        };
+        if !changed {
+            return;
+        }
+        self.update_root_screen();
+        self.place_x(sid, true);
+        let ds: Vec<u32> = self.dialogs.iter().filter(|d| d.1 == sid).map(|d| d.0).collect();
+        for d in ds {
+            self.place_dialog(d, sid);
+        }
+        self.sync();
+    }
+
+    pub fn close_surface(&mut self, sid: u32) {
+        if sid == TERM_SURFACE {
+            if self.term.take().is_some() {
+                self.term_display = None;
+                self.session_ended = true;
+                self.term_fb.dirty = true;
+                web_host::ws_send(&msg_u32(C_CLOSE_TERM, TERM_ID));
+            }
+            return;
+        }
+        if self.x_surfaces.contains_key(&sid) {
+            self.srv.input_close(sid);
+            self.sync();
+        }
     }
 
     pub fn on_ws_closed(&mut self) {
         self.connected = false;
-        self.dirty = true;
+        self.term_fb.dirty = true;
+        let xs: Vec<u32> = self.x_surfaces.keys().copied().collect();
+        self.x_surfaces.clear();
+        self.dialogs.clear();
+        self.overlays.clear();
+        self.focused_x = None;
+        self.last_x_surface = None;
+        for sid in xs {
+            web_host::surface_close(sid);
+        }
     }
 
     pub fn on_ws_msg(&mut self, msg: &[u8]) {
@@ -252,57 +326,56 @@ impl WebApp {
                     }
                 }
                 self.connected = true;
-                if self.tabs.is_empty() {
-                    self.open_terminal();
-                }
-                self.dirty = true;
+                self.open_terminal();
+                self.term_fb.dirty = true;
             }
             S_TERM_OPENED => {
-                let (Some(term_id), Some(display)) = (read_u32(msg, 1), read_u32(msg, 5)) else { return };
-                if let Some(i) = self.tab_of_term(term_id) {
-                    let tab_id = self.tabs[i].id;
-                    self.tabs[i].display = Some(display);
-                    self.displays.insert(display, tab_id);
+                let (Some(term_id), Some(display)) = (read_u32(msg, 1), read_u32(msg, 5)) else {
+                    return;
+                };
+                if term_id == TERM_ID {
+                    self.term_display = Some(display);
                 }
             }
             S_TERM_OUTPUT => {
                 let Some(term_id) = read_u32(msg, 1) else { return };
-                let data = &msg[5..];
-                if let Some(i) = self.tab_of_term(term_id) {
-                    let mut bell = false;
-                    let mut replies = Vec::new();
-                    let old_title = self.title_of(&self.tabs[i]);
-                    if let Kind::Term { term, .. } = &mut self.tabs[i].kind {
-                        term.feed(data);
-                        bell = term.take_bell();
-                        replies = term.take_replies();
-                    }
-                    for r in replies {
-                        web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, term_id, &r));
-                    }
-                    if bell {
-                        web_host::bell();
-                    }
-                    if self.title_of(&self.tabs[i]) != old_title {
-                        self.set_title();
-                        self.dirty = true;
-                    }
-                    if i == self.active {
-                        self.dirty = true;
-                    }
+                if term_id != TERM_ID {
+                    return;
                 }
+                let data = &msg[5..];
+                let Some(term) = self.term.as_mut() else { return };
+                let old_title = term.title().to_string();
+                term.feed(data);
+                let bell = term.take_bell();
+                let replies = term.take_replies();
+                let new_title = term.title().to_string();
+                for r in replies {
+                    web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &r));
+                }
+                if bell {
+                    web_host::bell();
+                }
+                if new_title != old_title {
+                    web_host::surface_title(TERM_SURFACE, &new_title);
+                }
+                self.update_term_cursor();
+                self.term_fb.dirty = true;
             }
             S_TERM_CLOSED => {
                 let Some(term_id) = read_u32(msg, 1) else { return };
-                if let Some(i) = self.tab_of_term(term_id) {
-                    self.remove_tab(i, false);
+                if term_id == TERM_ID {
+                    self.term = None;
+                    self.term_display = None;
+                    self.session_ended = true;
+                    self.term_fb.dirty = true;
+                    web_host::surface_close(TERM_SURFACE);
                 }
             }
             S_X11_OPEN => {
-                let (Some(conn_id), Some(display)) = (read_u32(msg, 1), read_u32(msg, 5)) else { return };
+                let (Some(conn_id), Some(display)) = (read_u32(msg, 1), read_u32(msg, 5)) else {
+                    return;
+                };
                 if let Some(cid) = self.srv.free_client_id() {
-                    // X clients reach the browser over the network, through the
-                    // machine that serves the page
                     self.srv.connect(cid, Box::new(WasmSink { conn_id }), display, true);
                     self.srv.conns.insert(conn_id as u64, cid);
                 } else {
@@ -330,8 +403,40 @@ impl WebApp {
 
     // ---- X windows ----
 
+    fn owner_of(&self, win: u32) -> Option<u32> {
+        if self.x_surfaces.contains_key(&win) {
+            return Some(win);
+        }
+        if let Some(&(_, owner)) = self.dialogs.iter().find(|d| d.0 == win) {
+            return Some(owner);
+        }
+        if let Some(&(_, owner)) = self.overlays.iter().find(|o| o.0 == win) {
+            return Some(owner);
+        }
+        let top = self.srv.toplevel_of(win);
+        if self.x_surfaces.contains_key(&top) {
+            Some(top)
+        } else {
+            None
+        }
+    }
+
+    fn set_x_focus(&mut self, next: Option<u32>) {
+        if self.focused_x == next {
+            return;
+        }
+        if let Some(old) = self.focused_x {
+            self.srv.input_focus(old, false);
+        }
+        self.focused_x = next;
+        if let Some(w) = next {
+            self.srv.input_focus(w, true);
+        }
+    }
+
     fn place_x(&mut self, top: u32, fit: bool) {
-        let (cw, ch) = (self.logical_w.round() as i32, (self.logical_h - BAR).round() as i32);
+        let Some(surf) = self.x_surfaces.get(&top) else { return };
+        let (cw, ch) = (surf.fb.logical_w.round() as i32, surf.fb.logical_h.round() as i32);
         let Some(win) = self.srv.wins.get(&top) else { return };
         let (mut ww, mut wh) = (win.w + 2 * win.bw, win.h + 2 * win.bw);
         if fit {
@@ -342,227 +447,167 @@ impl WebApp {
             wh = fh + 2 * bw;
         }
         let x = ((cw - ww) / 2).max(0);
-        let y = BAR as i32 + ((ch - wh) / 2).max(0);
+        let y = ((ch - wh) / 2).max(0);
         self.srv.input_move(top, x, y);
+        if let Some(s) = self.x_surfaces.get_mut(&top) {
+            s.fb.dirty = true;
+        }
     }
 
-    fn place_dialog(&mut self, d: u32) {
-        let (w, h) = (self.logical_w as i32, self.logical_h as i32);
+    fn place_dialog(&mut self, d: u32, owner: u32) {
+        let Some(surf) = self.x_surfaces.get(&owner) else { return };
+        let (w, h) = (surf.fb.logical_w.round() as i32, surf.fb.logical_h.round() as i32);
         let Some(win) = self.srv.wins.get(&d) else { return };
         let (ww, wh) = (win.w + 2 * win.bw, win.h + 2 * win.bw);
-        let inside = win.x >= 0 && win.y >= BAR as i32 && win.x + ww <= w && win.y + wh <= h;
+        let inside = win.x >= 0 && win.y >= 0 && win.x + ww <= w && win.y + wh <= h;
         if self.srv.size_hints(d).placed && inside {
             return;
         }
         let x = ((w - ww) / 2).max(0);
-        let y = BAR as i32 + ((h - BAR as i32 - wh) / 2).max(0);
+        let y = ((h - wh) / 2).max(0);
         self.srv.input_move(d, x, y);
+        if let Some(s) = self.x_surfaces.get_mut(&owner) {
+            s.fb.dirty = true;
+        }
+    }
+
+    fn overlay_owner(&self, top: u32) -> Option<u32> {
+        if let Some(last) = self.last_x_surface {
+            if self.x_surfaces.contains_key(&last) {
+                return Some(last);
+            }
+        }
+        if let Some(disp) = self.srv.display_of(top) {
+            if let Some(&owner) = self
+                .x_surfaces
+                .keys()
+                .find(|&&w| self.srv.display_of(w) == Some(disp))
+            {
+                return Some(owner);
+            }
+        }
+        self.x_surfaces.keys().next().copied()
     }
 
     fn x_show(&mut self, top: u32) {
         let Some(w) = self.srv.wins.get(&top) else { return };
         if w.override_redirect {
-            if !self.overlays.contains(&top) {
-                self.overlays.push(top);
+            let Some(owner) = self.overlay_owner(top) else { return };
+            if !self.overlays.iter().any(|o| o.0 == top) {
+                self.overlays.push((top, owner));
             }
+            let (sw, sh) = self
+                .x_surfaces
+                .get(&owner)
+                .map(|s| (s.fb.logical_w as i32, s.fb.logical_h as i32))
+                .unwrap_or((self.srv.screen_w, self.srv.screen_h));
             let (ow, oh) = (w.w + 2 * w.bw, w.h + 2 * w.bw);
-            let nx = w.x.min(self.logical_w as i32 - ow).max(0);
-            let ny = w.y.min(self.logical_h as i32 - oh).max(0);
+            let nx = w.x.min(sw - ow).max(0);
+            let ny = w.y.min(sh - oh).max(0);
             if (nx, ny) != (w.x, w.y) {
                 self.srv.input_move(top, nx, ny);
             }
-            self.dirty = true;
+            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                s.fb.dirty = true;
+            }
             return;
         }
-        if self.tab_of_top(top).is_some() || self.dialogs.iter().any(|d| d.0 == top) {
-            self.dirty = true;
+        if let Some(s) = self.x_surfaces.get_mut(&top) {
+            s.fb.dirty = true;
+            return;
+        }
+        if let Some(&(_, owner)) = self.dialogs.iter().find(|d| d.0 == top) {
+            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                s.fb.dirty = true;
+            }
             return;
         }
         if let Some(parent) = self.srv.transient_for(top) {
-            let tab = self
-                .tab_of_top(parent)
-                .or_else(|| self.dialogs.iter().find(|d| d.0 == parent).and_then(|d| self.tab_index(d.1)));
-            if let Some(i) = tab {
-                let id = self.tabs[i].id;
-                self.dialogs.push((top, id));
-                self.place_dialog(top);
-                self.key_top.insert(id, top);
-                if i == self.active {
-                    self.srv.input_raise(top);
-                    if self.focused {
-                        self.srv.input_focus(top, true);
-                    }
+            if let Some(owner) = self.owner_of(parent) {
+                self.dialogs.push((top, owner));
+                self.place_dialog(top, owner);
+                let owner_focused = if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                    s.key_top = top;
+                    s.fb.dirty = true;
+                    s.focused
+                } else {
+                    false
+                };
+                self.srv.input_raise(top);
+                if owner_focused {
+                    self.set_x_focus(Some(top));
                 }
-                self.dirty = true;
                 return;
             }
         }
-        let group = self.srv.display_of(top).and_then(|d| self.displays.get(&d).copied());
-        let pos = match group.and_then(|g| self.tabs.iter().rposition(|t| t.group == g)) {
-            Some(p) => p + 1,
-            None => self.tabs.len(),
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.tabs.insert(pos, Tab { id, kind: Kind::X(top), group: group.unwrap_or(0), display: None });
-        if pos <= self.active && self.active < self.tabs.len() - 1 {
-            self.active += 1;
-        }
+        let surf = XSurface::new(top, self.term_fb.logical_w, self.term_fb.logical_h);
+        self.x_surfaces.insert(top, surf);
+        self.last_x_surface = Some(top);
+        self.update_root_screen();
         self.place_x(top, true);
-        self.activate(pos);
+        self.srv.input_raise(top);
+        let title = self.x_title(top);
+        web_host::surface_open(top, &title);
     }
 
     fn x_gone(&mut self, top: u32) {
-        self.overlays.retain(|&o| o != top);
+        let mut touched_owners: Vec<u32> = Vec::new();
+        self.overlays.retain(|&(o, owner)| {
+            if o == top {
+                touched_owners.push(owner);
+                false
+            } else {
+                true
+            }
+        });
+        for owner in touched_owners {
+            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                if s.over == XOver::X(top) {
+                    s.over = XOver::Nothing;
+                }
+                s.fb.dirty = true;
+            }
+        }
+
         if let Some(k) = self.dialogs.iter().position(|d| d.0 == top) {
-            let (_, tab) = self.dialogs.remove(k);
-            if self.key_top.get(&tab) == Some(&top) {
-                let next = self.dialogs.iter().rev().find(|d| d.1 == tab).map(|d| d.0);
-                let back = next.or_else(|| {
-                    self.tab_index(tab).and_then(|i| match self.tabs[i].kind {
-                        Kind::X(w) => Some(w),
-                        _ => None,
-                    })
-                });
-                if let Some(b) = back {
-                    self.key_top.insert(tab, b);
-                    if self.focused && self.tab_index(tab) == Some(self.active) {
-                        self.srv.input_focus(b, true);
-                    }
+            let (_, owner) = self.dialogs.remove(k);
+            let next = self.dialogs.iter().rev().find(|d| d.1 == owner).map(|d| d.0).unwrap_or(owner);
+            let mut refocus = false;
+            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                if s.key_top == top {
+                    s.key_top = next;
+                    refocus = s.focused;
+                }
+                if s.over == XOver::X(top) {
+                    s.over = XOver::Nothing;
+                }
+                s.fb.dirty = true;
+            }
+            if self.focused_x == Some(top) {
+                self.focused_x = None;
+                if refocus {
+                    self.set_x_focus(Some(next));
                 }
             }
-        }
-        if let Some(i) = self.tab_of_top(top) {
-            self.remove_tab(i, false);
-        }
-        if self.over == Over::X(top) {
-            self.over = Over::Nothing;
-        }
-        self.dirty = true;
-    }
-
-    fn active_key_top(&self) -> Option<u32> {
-        let t = self.tabs.get(self.active)?;
-        match t.kind {
-            Kind::X(w) => Some(*self.key_top.get(&t.id).unwrap_or(&w)),
-            Kind::Term { .. } => None,
-        }
-    }
-
-    fn activate(&mut self, i: usize) {
-        if i >= self.tabs.len() {
             return;
         }
-        let old = self.active_key_top();
-        if self.active != i {
-            if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get(self.active) {
-                if let Some(b) = term.focus_bytes(false) {
-                    web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, b));
-                }
-            }
-        }
-        self.active = i;
-        let new = self.active_key_top();
-        if old != new {
-            if let Some(o) = old {
-                self.srv.input_focus(o, false);
-            }
-        }
-        match &self.tabs[i].kind {
-            Kind::Term { term_id, term } => {
-                if let Some(b) = term.focus_bytes(self.focused) {
-                    web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, b));
-                }
-            }
-            Kind::X(w) => {
-                let (w, id) = (*w, self.tabs[i].id);
-                self.srv.input_raise(w);
-                let ds: Vec<u32> = self.dialogs.iter().filter(|d| d.1 == id).map(|d| d.0).collect();
-                for d in ds {
-                    self.srv.input_raise(d);
-                }
-                if self.focused {
-                    if let Some(k) = new {
-                        self.srv.input_focus(k, true);
-                    }
-                }
-            }
-        }
-        self.set_title();
-        self.update_cursor();
-        self.dirty = true;
-    }
 
-    fn set_title(&self) {
-        if let Some(t) = self.tabs.get(self.active) {
-            web_host::set_title(&format!("{} — crystalX", self.title_of(t)));
-        } else {
-            web_host::set_title("crystalX");
-        }
-    }
-
-    pub fn close_tab(&mut self, i: usize) {
-        match self.tabs.get(i).map(|t| &t.kind) {
-            Some(Kind::Term { .. }) => self.remove_tab(i, true),
-            Some(Kind::X(w)) => {
-                let w = *w;
-                self.srv.input_close(w);
-                self.sync();
+        if self.x_surfaces.remove(&top).is_some() {
+            let removed_dialogs: Vec<u32> =
+                self.dialogs.iter().filter(|d| d.1 == top).map(|d| d.0).collect();
+            self.dialogs.retain(|d| d.1 != top);
+            self.overlays.retain(|o| o.1 != top);
+            if self.focused_x == Some(top)
+                || self.focused_x.is_some_and(|f| removed_dialogs.contains(&f))
+            {
+                self.focused_x = None;
             }
-            None => {}
-        }
-    }
-
-    fn remove_tab(&mut self, i: usize, notify_device: bool) {
-        if i >= self.tabs.len() {
-            return;
-        }
-        let t = self.tabs.remove(i);
-        if let Some(n) = t.display {
-            self.displays.remove(&n);
-        }
-        if notify_device {
-            if let Kind::Term { term_id, .. } = t.kind {
-                web_host::ws_send(&msg_u32(C_CLOSE_TERM, term_id));
+            if self.last_x_surface == Some(top) {
+                self.last_x_surface = self.x_surfaces.keys().next().copied();
             }
+            self.update_root_screen();
+            web_host::surface_close(top);
         }
-        self.key_top.remove(&t.id);
-        self.dialogs.retain(|d| d.1 != t.id);
-        if self.tabs.is_empty() {
-            self.active = 0;
-            self.set_title();
-            self.dirty = true;
-            return;
-        }
-        let a = if self.active >= i { self.active.saturating_sub(1) } else { self.active };
-        let a = a.min(self.tabs.len() - 1);
-        self.active = usize::MAX;
-        self.activate(a);
-    }
-
-    fn relayout(&mut self) {
-        let (cols, rows) = self.term_grid();
-        let mut xs = Vec::new();
-        for t in &mut self.tabs {
-            match &mut t.kind {
-                Kind::Term { term_id, term } => {
-                    if term.cols() != cols || term.rows() != rows {
-                        term.resize(cols, rows);
-                        web_host::ws_send(&msg_u32_u16_u16(C_TERM_RESIZE, *term_id, cols as u16, rows as u16));
-                    }
-                }
-                Kind::X(w) => xs.push(*w),
-            }
-        }
-        for w in xs {
-            self.place_x(w, true);
-        }
-        let ds: Vec<u32> = self.dialogs.iter().map(|d| d.0).collect();
-        for d in ds {
-            self.place_dialog(d);
-        }
-        self.sync();
-        self.dirty = true;
     }
 
     fn sync(&mut self) {
@@ -576,32 +621,53 @@ impl WebApp {
                     FeCmd::Show(id) => self.x_show(id),
                     FeCmd::Hide(id) | FeCmd::Destroy(id) => self.x_gone(id),
                     FeCmd::Configure(id) => {
-                        if self.tab_of_top(id).is_some() {
+                        if self.x_surfaces.contains_key(&id) {
                             self.place_x(id, false);
+                        } else if let Some(&(_, owner)) = self.dialogs.iter().find(|d| d.0 == id) {
+                            self.place_dialog(id, owner);
+                        } else if let Some(owner) = self.owner_of(id) {
+                            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                                s.fb.dirty = true;
+                            }
                         }
-                        self.dirty = true;
                     }
-                    FeCmd::Title(_) => {
-                        self.set_title();
-                        self.dirty = true;
+                    FeCmd::Title(id) => {
+                        if let Some(owner) = self.owner_of(id) {
+                            let title = self.x_title(owner);
+                            web_host::surface_title(owner, &title);
+                        }
                     }
                     FeCmd::Hints(id) => {
-                        if self.tab_of_top(id).is_some() {
+                        if self.x_surfaces.contains_key(&id) {
                             self.place_x(id, true);
                         }
                     }
-                    FeCmd::Cursor(_) => self.update_cursor(),
-                    FeCmd::Raise(_) => self.dirty = true,
+                    FeCmd::Cursor(id) => {
+                        if let Some(owner) = self.owner_of(id).or(self.last_x_surface) {
+                            self.update_x_cursor(owner);
+                        }
+                    }
+                    FeCmd::Raise(id) => {
+                        if let Some(owner) = self.owner_of(id) {
+                            if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                                s.fb.dirty = true;
+                            }
+                        }
+                    }
                     FeCmd::Focus(id) => {
-                        if let Some(i) = self.tab_of_top(id) {
-                            if i != self.active {
-                                self.activate(i);
+                        if self.x_surfaces.contains_key(&id) {
+                            web_host::surface_focus(id);
+                        } else if let Some(&(_, owner)) = self.dialogs.iter().find(|d| d.0 == id) {
+                            let owner_focused = if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                                s.key_top = id;
+                                s.focused
+                            } else {
+                                false
+                            };
+                            if owner_focused {
+                                self.set_x_focus(Some(id));
                             }
-                        } else if let Some(&(d, tab)) = self.dialogs.iter().find(|d| d.0 == id) {
-                            self.key_top.insert(tab, d);
-                            if self.focused && self.tab_index(tab) == Some(self.active) {
-                                self.srv.input_focus(d, true);
-                            }
+                            web_host::surface_focus(owner);
                         }
                     }
                     FeCmd::Bell => web_host::bell(),
@@ -610,33 +676,33 @@ impl WebApp {
             }
         }
         let dirty: Vec<u32> = self.srv.dirty.drain().collect();
-        if dirty.iter().any(|&d| self.shown(d)) {
-            self.dirty = true;
+        for d in dirty {
+            if let Some(owner) = self.owner_of(d) {
+                if let Some(s) = self.x_surfaces.get_mut(&owner) {
+                    s.fb.dirty = true;
+                }
+            }
         }
         self.srv.flush();
     }
 
-    fn shown(&self, top: u32) -> bool {
-        if self.overlays.contains(&top) {
-            return true;
-        }
-        let Some(t) = self.tabs.get(self.active) else { return false };
-        matches!(t.kind, Kind::X(w) if w == top) || self.dialogs.iter().any(|d| d.0 == top && d.1 == t.id)
-    }
-
     // ---- cursors ----
 
-    fn update_cursor(&mut self) {
-        let css = match self.over {
-            Over::Bar => match self.hover_bar {
-                BarHit::Tab(_) | BarHit::Close(_) | BarHit::Plus => "pointer".to_string(),
-                BarHit::Nothing => "default".to_string(),
-            },
-            Over::Term => {
-                let tracking = self.tabs.get(self.active).is_some_and(|t| matches!(&t.kind, Kind::Term { term, .. } if term.mouse_tracking()));
-                if tracking { "default".to_string() } else { "text".to_string() }
-            }
-            Over::X(_) => match self.srv.current_cursor().as_deref() {
+    fn update_term_cursor(&mut self) {
+        let css = match &self.term {
+            Some(term) if !term.mouse_tracking() => "text",
+            _ => "default",
+        };
+        if css != self.term_cursor_css {
+            self.term_cursor_css = css.to_string();
+            web_host::surface_cursor(TERM_SURFACE, css);
+        }
+    }
+
+    fn update_x_cursor(&mut self, sid: u32) {
+        let Some(over) = self.x_surfaces.get(&sid).map(|s| s.over) else { return };
+        let css = match over {
+            XOver::X(_) => match self.srv.current_cursor().as_deref() {
                 Some(Cursor::Shape(g)) => ui::cursor_css(*g).to_string(),
                 Some(Cursor::Image { w, h, hx, hy, rgba, scale }) => {
                     let s = (*scale).max(1) as u32;
@@ -646,39 +712,17 @@ impl WebApp {
                 }
                 None => "default".to_string(),
             },
-            Over::XRoot | Over::Nothing => "default".to_string(),
+            XOver::Root | XOver::Nothing => "default".to_string(),
         };
-        if css != self.cursor_css {
-            self.cursor_css = css.clone();
-            web_host::set_cursor(&css);
+        if let Some(s) = self.x_surfaces.get_mut(&sid) {
+            if css != s.cursor_css {
+                s.cursor_css = css.clone();
+                web_host::surface_cursor(sid, &css);
+            }
         }
     }
 
     // ---- hit testing & input ----
-
-    fn tab_slots(&self) -> (Vec<(f64, f64)>, f64) {
-        let n = self.tabs.len().max(1) as f64;
-        let tw = ((self.logical_w - 8.0 - 40.0) / n).clamp(60.0, 240.0);
-        let slots: Vec<(f64, f64)> = (0..self.tabs.len()).map(|i| (8.0 + i as f64 * tw, tw)).collect();
-        (slots, 8.0 + self.tabs.len() as f64 * tw + 4.0)
-    }
-
-    fn bar_hit(&self, x: f64, y: f64) -> BarHit {
-        if y >= BAR {
-            return BarHit::Nothing;
-        }
-        let (slots, plus) = self.tab_slots();
-        for (i, (sx, sw)) in slots.iter().enumerate() {
-            if x >= *sx && x < sx + sw - 4.0 {
-                let close_x = sx + sw - 4.0 - 24.0;
-                return if x >= close_x && y >= 8.0 { BarHit::Close(i) } else { BarHit::Tab(i) };
-            }
-        }
-        if x >= plus && x < plus + 30.0 {
-            return BarHit::Plus;
-        }
-        BarHit::Nothing
-    }
 
     fn x_hit(&self, top: u32, x: f64, y: f64) -> bool {
         let Some(w) = self.srv.wins.get(&top) else { return false };
@@ -690,48 +734,41 @@ impl WebApp {
         x >= x0 && y >= y0 && x < x0 + ww && y < y0 + wh
     }
 
-    fn hit(&self, x: f64, y: f64) -> Over {
-        // Overlays (menus) in reverse stacking order
+    fn hit_x(&self, sid: u32, x: f64, y: f64) -> XOver {
         if let Some(root) = self.srv.wins.get(&ROOT) {
             for &c in root.children.iter().rev() {
-                if self.overlays.contains(&c) && self.x_hit(c, x, y) {
-                    return Over::X(c);
+                if self.overlays.iter().any(|&(o, owner)| o == c && owner == sid)
+                    && self.x_hit(c, x, y)
+                {
+                    return XOver::X(c);
                 }
             }
         }
-        if y < BAR {
-            return Over::Bar;
-        }
-        let Some(t) = self.tabs.get(self.active) else { return Over::Nothing };
-        match t.kind {
-            Kind::Term { .. } => Over::Term,
-            Kind::X(w) => {
-                for &(d, tid) in self.dialogs.iter().rev() {
-                    if tid == t.id && self.x_hit(d, x, y) {
-                        return Over::X(d);
-                    }
-                }
-                if self.x_hit(w, x, y) {
-                    Over::X(w)
-                } else {
-                    Over::XRoot
-                }
+        for &(d, owner) in self.dialogs.iter().rev() {
+            if owner == sid && self.x_hit(d, x, y) {
+                return XOver::X(d);
             }
+        }
+        if self.x_hit(sid, x, y) {
+            XOver::X(sid)
+        } else {
+            XOver::Root
         }
     }
 
-    fn active_x_top(&self) -> Option<u32> {
+    fn active_x_top(&self, sid: u32) -> Option<u32> {
+        let s = self.x_surfaces.get(&sid)?;
         self.srv
             .input
             .grab
             .as_ref()
             .map(|g| self.srv.toplevel_of(g.win))
-            .or(match self.pressed {
-                Some(Over::X(w)) => Some(w),
+            .or(match s.pressed {
+                Some(XOver::X(w)) => Some(w),
                 _ => None,
             })
-            .or(match self.over {
-                Over::X(w) => Some(w),
+            .or(match s.over {
+                XOver::X(w) => Some(w),
                 _ => None,
             })
     }
@@ -739,7 +776,7 @@ impl WebApp {
     fn term_cell(&self, x: f64, y: f64) -> (usize, usize) {
         let s = self.scale as f64;
         let col = (((x - PAD) * s) / self.cell.w as f64).floor().max(0.0) as usize;
-        let row = (((y - BAR - PAD) * s) / self.cell.h as f64).floor().max(0.0) as usize;
+        let row = (((y - PAD) * s) / self.cell.h as f64).floor().max(0.0) as usize;
         (col, row)
     }
 
@@ -750,63 +787,62 @@ impl WebApp {
         }
     }
 
-    pub fn on_mouse_move(&mut self, x: f64, y: f64) {
-        self.ptr = (x, y);
-        let new_over = self.hit(x, y);
-        let old_over = self.over;
-        self.over = new_over;
-
-        if new_over == Over::Bar {
-            let hb = self.bar_hit(x, y);
-            if hb != self.hover_bar {
-                self.hover_bar = hb;
-                self.dirty = true;
+    pub fn on_mouse_move(&mut self, sid: u32, x: f64, y: f64) {
+        if sid == TERM_SURFACE {
+            self.term_ptr = (x, y);
+            let (col, row) = self.term_cell(x, y);
+            if let Some(term) = self.term.as_mut() {
+                if term.mouse_tracking() {
+                    if let Some(b) = term.encode_mouse_move(col, row, self.mods) {
+                        web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
+                    }
+                } else if self.term_pressed {
+                    term.update_selection(col, row);
+                    self.term_fb.dirty = true;
+                }
             }
-        } else if self.hover_bar != BarHit::Nothing {
-            self.hover_bar = BarHit::Nothing;
-            self.dirty = true;
+            self.update_term_cursor();
+            return;
         }
 
-        if self.srv.input.grab.is_some() || matches!(self.pressed, Some(Over::X(_))) {
-            if let Some(top) = self.active_x_top() {
+        if !self.x_surfaces.contains_key(&sid) {
+            return;
+        }
+        self.last_x_surface = Some(sid);
+        let new_over = self.hit_x(sid, x, y);
+        let (old_over, pressed) = {
+            let s = self.x_surfaces.get_mut(&sid).unwrap();
+            s.ptr = (x, y);
+            let old = s.over;
+            s.over = new_over;
+            (old, s.pressed)
+        };
+
+        if self.srv.input.grab.is_some() || matches!(pressed, Some(XOver::X(_))) {
+            if let Some(top) = self.active_x_top(sid) {
                 self.send_x_motion(top, x, y);
                 self.sync();
             }
-            self.update_cursor();
+            self.update_x_cursor(sid);
             return;
         }
 
         if old_over != new_over {
-            if let Over::X(old_top) = old_over {
+            if let XOver::X(old_top) = old_over {
                 self.srv.input_leave(old_top);
             }
-            if let Over::X(new_top) = new_over {
+            if let XOver::X(new_top) = new_over {
                 self.send_x_motion(new_top, x, y);
             }
             self.sync();
-        } else if let Over::X(top) = new_over {
+        } else if let XOver::X(top) = new_over {
             self.send_x_motion(top, x, y);
             self.sync();
         }
-
-        if matches!(self.pressed, Some(Over::Term)) || new_over == Over::Term {
-            let (col, row) = self.term_cell(x, y);
-            if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
-                if term.mouse_tracking() {
-                    if let Some(b) = term.encode_mouse_move(col, row, self.mods) {
-                        web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &b));
-                    }
-                } else if matches!(self.pressed, Some(Over::Term)) {
-                    term.update_selection(col, row);
-                    self.dirty = true;
-                }
-            }
-        }
-
-        self.update_cursor();
+        self.update_x_cursor(sid);
     }
 
-    pub fn on_mouse_button(&mut self, btn: u8, pressed: bool, mods: u8) {
+    pub fn on_mouse_button(&mut self, sid: u32, btn: u8, pressed: bool, mods: u8) {
         self.mods = mods;
         self.srv.input_mods(mod_bits(mods));
         let xbtn = match btn {
@@ -815,189 +851,193 @@ impl WebApp {
             2 => 3,
             _ => return,
         };
+
+        if sid == TERM_SURFACE {
+            let (col, row) = self.term_cell(self.term_ptr.0, self.term_ptr.1);
+            if pressed {
+                self.term_pressed = true;
+                if let Some(term) = self.term.as_mut() {
+                    if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+                        if let Some(b) = term.encode_mouse(btn, true, col, row, mods) {
+                            web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
+                        }
+                    } else if btn == 0 {
+                        term.begin_selection(col, row);
+                        self.term_fb.dirty = true;
+                    }
+                }
+            } else {
+                let was = self.term_pressed;
+                self.term_pressed = false;
+                if was {
+                    if let Some(term) = self.term.as_mut() {
+                        if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+                            if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
+                                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
+                            }
+                        } else if btn == 0 {
+                            term.end_selection();
+                            if let Some(sel) = term.selected_text() {
+                                web_host::set_clipboard(&sel);
+                            }
+                            self.term_fb.dirty = true;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(ptr) = self.x_surfaces.get(&sid).map(|s| s.ptr) else { return };
+        self.last_x_surface = Some(sid);
         if pressed {
-            let over = self.hit(self.ptr.0, self.ptr.1);
-            self.over = over;
+            let over = self.hit_x(sid, ptr.0, ptr.1);
+            if let Some(s) = self.x_surfaces.get_mut(&sid) {
+                s.over = over;
+            }
             if self.srv.input.grab.is_some() {
-                if let Some(top) = self.active_x_top() {
-                    self.send_x_motion(top, self.ptr.0, self.ptr.1);
+                if let Some(top) = self.active_x_top(sid) {
+                    self.send_x_motion(top, ptr.0, ptr.1);
                     self.srv.input_button(top, xbtn, true);
                     self.sync();
                 }
                 return;
             }
-            self.pressed = Some(over);
-            match over {
-                Over::Bar => {
-                    if btn == 0 {
-                        match self.bar_hit(self.ptr.0, self.ptr.1) {
-                            BarHit::Tab(i) => self.activate(i),
-                            BarHit::Close(i) => self.close_tab(i),
-                            BarHit::Plus => self.open_terminal(),
-                            BarHit::Nothing => {}
-                        }
-                    } else if btn == 1 {
-                        if let BarHit::Tab(i) = self.bar_hit(self.ptr.0, self.ptr.1) {
-                            self.close_tab(i);
-                        }
+            if let Some(s) = self.x_surfaces.get_mut(&sid) {
+                s.pressed = Some(over);
+            }
+            if let XOver::X(top) = over {
+                let is_overlay = self.overlays.iter().any(|o| o.0 == top);
+                if !is_overlay {
+                    let focused = if let Some(s) = self.x_surfaces.get_mut(&sid) {
+                        s.key_top = top;
+                        s.focused
+                    } else {
+                        false
+                    };
+                    self.srv.input_raise(top);
+                    if focused {
+                        self.set_x_focus(Some(top));
                     }
                 }
-                Over::Term => {
-                    let (col, row) = self.term_cell(self.ptr.0, self.ptr.1);
-                    if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
-                        if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
-                            if let Some(b) = term.encode_mouse(btn, true, col, row, mods) {
-                                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &b));
-                            }
-                        } else if btn == 0 {
-                            term.begin_selection(col, row);
-                            self.dirty = true;
-                        }
-                    }
-                }
-                Over::X(top) => {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        if !self.overlays.contains(&top) {
-                            self.key_top.insert(t.id, top);
-                            self.srv.input_raise(top);
-                            if self.focused {
-                                self.srv.input_focus(top, true);
-                            }
-                        }
-                    }
-                    self.send_x_motion(top, self.ptr.0, self.ptr.1);
-                    self.srv.input_button(top, xbtn, true);
-                    self.sync();
-                }
-                Over::XRoot | Over::Nothing => {}
+                self.send_x_motion(top, ptr.0, ptr.1);
+                self.srv.input_button(top, xbtn, true);
+                self.sync();
             }
         } else {
-            let was = self.pressed.take();
-            if self.srv.input.grab.is_some() || matches!(was, Some(Over::X(_))) {
-                if let Some(top) = self.active_x_top() {
+            let was = self.x_surfaces.get_mut(&sid).and_then(|s| s.pressed.take());
+            if self.srv.input.grab.is_some() || matches!(was, Some(XOver::X(_))) {
+                if let Some(top) = self.active_x_top(sid) {
                     self.srv.input_button(top, xbtn, false);
                     self.sync();
                 }
+            }
+        }
+    }
+
+    pub fn on_wheel(&mut self, sid: u32, dx: f64, dy: f64, mods: u8) {
+        self.mods = mods;
+        self.srv.input_mods(mod_bits(mods));
+        if sid == TERM_SURFACE {
+            let lines = (dy / 20.0).round() as i32;
+            let lines = if lines == 0 && dy != 0.0 { dy.signum() as i32 } else { lines };
+            let (col, row) = self.term_cell(self.term_ptr.0, self.term_ptr.1);
+            if let Some(term) = self.term.as_mut() {
+                if term.mouse_tracking() {
+                    let btn = if dy < 0.0 { 4 } else { 5 };
+                    if let Some(b) = term.encode_mouse(btn, true, col, row, mods) {
+                        web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
+                    }
+                } else {
+                    term.scroll_lines(-lines);
+                    self.term_fb.dirty = true;
+                }
+            }
+            return;
+        }
+
+        let Some(ptr) = self.x_surfaces.get(&sid).map(|s| s.ptr) else { return };
+        if let XOver::X(top) = self.hit_x(sid, ptr.0, ptr.1) {
+            let (mut sx, mut sy) = self.x_surfaces.get(&sid).map(|s| s.scroll).unwrap_or((0.0, 0.0));
+            sx += dx;
+            sy += dy;
+            while sy.abs() >= WHEEL_STEP {
+                let b = if sy < 0.0 { 4 } else { 5 };
+                sy -= sy.signum() * WHEEL_STEP;
+                self.srv.input_button(top, b, true);
+                self.srv.input_button(top, b, false);
+            }
+            while sx.abs() >= WHEEL_STEP {
+                let b = if sx < 0.0 { 6 } else { 7 };
+                sx -= sx.signum() * WHEEL_STEP;
+                self.srv.input_button(top, b, true);
+                self.srv.input_button(top, b, false);
+            }
+            if let Some(s) = self.x_surfaces.get_mut(&sid) {
+                s.scroll = (sx, sy);
+            }
+            self.sync();
+        }
+    }
+
+    pub fn on_key(&mut self, sid: u32, code: &str, key: &str, pressed: bool, repeat: bool, mods: u8) {
+        self.mods = mods;
+        self.srv.input_mods(mod_bits(mods));
+
+        if sid == TERM_SURFACE {
+            if pressed
+                && ((mods & MOD_CTRL) != 0 && (mods & MOD_SHIFT) != 0 || (mods & MOD_META) != 0)
+                && key.eq_ignore_ascii_case("c")
+            {
+                if let Some(term) = self.term.as_ref() {
+                    if let Some(sel) = term.selected_text() {
+                        web_host::set_clipboard(&sel);
+                        return;
+                    }
+                }
+            }
+            if !pressed {
                 return;
             }
-            if matches!(was, Some(Over::Term)) {
-                let (col, row) = self.term_cell(self.ptr.0, self.ptr.1);
-                if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
-                    if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
-                        if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
-                            web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &b));
-                        }
-                    } else if btn == 0 {
-                        term.end_selection();
-                        if let Some(sel) = term.selected_text() {
-                            web_host::set_clipboard(&sel);
-                        }
-                        self.dirty = true;
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn on_wheel(&mut self, dx: f64, dy: f64, mods: u8) {
-        self.mods = mods;
-        self.srv.input_mods(mod_bits(mods));
-        let over = self.hit(self.ptr.0, self.ptr.1);
-        match over {
-            Over::X(top) => {
-                self.scroll.0 += dx;
-                self.scroll.1 += dy;
-                while self.scroll.1.abs() >= WHEEL_STEP {
-                    let b = if self.scroll.1 < 0.0 { 4 } else { 5 };
-                    self.scroll.1 -= self.scroll.1.signum() * WHEEL_STEP;
-                    self.srv.input_button(top, b, true);
-                    self.srv.input_button(top, b, false);
-                }
-                while self.scroll.0.abs() >= WHEEL_STEP {
-                    let b = if self.scroll.0 < 0.0 { 6 } else { 7 };
-                    self.scroll.0 -= self.scroll.0.signum() * WHEEL_STEP;
-                    self.srv.input_button(top, b, true);
-                    self.srv.input_button(top, b, false);
-                }
-                self.sync();
-            }
-            Over::Term => {
-                let lines = (dy / 20.0).round() as i32;
-                let lines = if lines == 0 && dy != 0.0 { dy.signum() as i32 } else { lines };
-                let (col, row) = self.term_cell(self.ptr.0, self.ptr.1);
-                if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
-                    if term.mouse_tracking() {
-                        let btn = if dy < 0.0 { 4 } else { 5 };
-                        if let Some(b) = term.encode_mouse(btn, true, col, row, mods) {
-                            web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &b));
-                        }
-                    } else {
-                        // Browser dy > 0 scrolls down (toward bottom), dy < 0 scrolls up (into scrollback)
-                        term.scroll_lines(-lines);
-                        self.dirty = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn on_key(&mut self, code: &str, key: &str, pressed: bool, repeat: bool, mods: u8) {
-        self.mods = mods;
-        self.srv.input_mods(mod_bits(mods));
-        if pressed && (mods & MOD_CTRL) != 0 && (mods & MOD_SHIFT) != 0 && key.eq_ignore_ascii_case("c") {
-            if let Some(Tab { kind: Kind::Term { term, .. }, .. }) = self.tabs.get(self.active) {
-                if let Some(sel) = term.selected_text() {
-                    web_host::set_clipboard(&sel);
-                    return;
-                }
-            }
-        }
-        if pressed && (mods & MOD_META) != 0 && key.eq_ignore_ascii_case("c") {
-            if let Some(Tab { kind: Kind::Term { term, .. }, .. }) = self.tabs.get(self.active) {
-                if let Some(sel) = term.selected_text() {
-                    web_host::set_clipboard(&sel);
-                    return;
-                }
-            }
-        }
-
-        if self.active_key_top().is_some() {
-            if let Some(kc) = keymap::from_dom_code(code) {
-                if pressed && repeat {
-                    self.srv.input_key_repeat(kc);
-                } else {
-                    self.srv.input_key(kc, pressed);
-                }
-                self.sync();
-            }
-            return;
-        }
-
-        if !pressed {
-            return;
-        }
-        if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
             if (mods & MOD_META) != 0 {
                 return;
             }
-            if let Some(bytes) = term.encode_key(key, mods) {
-                term.reset_scroll();
-                term.clear_selection();
-                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &bytes));
-                self.dirty = true;
+            if let Some(term) = self.term.as_mut() {
+                if let Some(bytes) = term.encode_key(key, mods) {
+                    term.reset_scroll();
+                    term.clear_selection();
+                    web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &bytes));
+                    self.term_fb.dirty = true;
+                }
             }
+            return;
+        }
+
+        let Some(key_top) = self.x_surfaces.get(&sid).map(|s| s.key_top) else { return };
+        self.last_x_surface = Some(sid);
+        if self.focused_x != Some(key_top) {
+            self.set_x_focus(Some(key_top));
+        }
+        if let Some(kc) = keymap::from_dom_code(code) {
+            if pressed && repeat {
+                self.srv.input_key_repeat(kc);
+            } else {
+                self.srv.input_key(kc, pressed);
+            }
+            self.sync();
         }
     }
 
-    pub fn on_paste(&mut self, text: &str) {
+    pub fn on_paste(&mut self, sid: u32, text: &str) {
         self.srv.os_clipboard(text.to_string());
-        if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get_mut(self.active) {
-            let bytes = term.paste_bytes(text);
-            term.reset_scroll();
-            term.clear_selection();
-            web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, &bytes));
-            self.dirty = true;
+        if sid == TERM_SURFACE {
+            if let Some(term) = self.term.as_mut() {
+                let bytes = term.paste_bytes(text);
+                term.reset_scroll();
+                term.clear_selection();
+                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &bytes));
+                self.term_fb.dirty = true;
+            }
         } else {
             self.sync();
         }
@@ -1008,81 +1048,45 @@ impl WebApp {
         self.sync();
     }
 
-    pub fn on_focus(&mut self, focused: bool) {
-        self.focused = focused;
-        if let Some(top) = self.active_key_top() {
-            self.srv.input_focus(top, focused);
-            self.sync();
-        } else if let Some(Tab { kind: Kind::Term { term_id, term }, .. }) = self.tabs.get(self.active) {
-            if let Some(b) = term.focus_bytes(focused) {
-                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, *term_id, b));
+    pub fn on_focus(&mut self, sid: u32, focused: bool) {
+        if sid == TERM_SURFACE {
+            self.term_focused = focused;
+            if focused {
+                self.set_x_focus(None);
+                self.sync();
             }
+            if let Some(term) = self.term.as_ref() {
+                if let Some(b) = term.focus_bytes(focused) {
+                    web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, b));
+                }
+            }
+            self.term_fb.dirty = true;
+            return;
         }
-        self.dirty = true;
+
+        let key_top = match self.x_surfaces.get_mut(&sid) {
+            Some(s) => {
+                s.focused = focused;
+                s.fb.dirty = true;
+                s.key_top
+            }
+            None => return,
+        };
+        if focused {
+            self.last_x_surface = Some(sid);
+            self.srv.input_raise(sid);
+            let ds: Vec<u32> = self.dialogs.iter().filter(|d| d.1 == sid).map(|d| d.0).collect();
+            for d in ds {
+                self.srv.input_raise(d);
+            }
+            self.set_x_focus(Some(key_top));
+        } else if self.focused_x == Some(key_top) {
+            self.set_x_focus(None);
+        }
+        self.sync();
     }
 
     // ---- rendering ----
-
-    fn draw_bar(&self, cv: &mut Canvas) {
-        let s = self.scale;
-        let sf = s as f64;
-        let p = |v: f64| (v * sf).round() as i32;
-        cv.fill(0, 0, cv.w, p(BAR), BAR_BG);
-        let (slots, plus) = self.tab_slots();
-        let has_kids = |g: u64| self.tabs.iter().any(|t| t.group == g && matches!(t.kind, Kind::X(_)));
-        for (i, (t, (sx, sw))) in self.tabs.iter().zip(slots).enumerate() {
-            let active = i == self.active;
-            let hovered = matches!(self.hover_bar, BarHit::Tab(j) | BarHit::Close(j) if j == i);
-            let bg = if active {
-                match t.kind {
-                    Kind::Term { .. } => TERM_BG,
-                    Kind::X(_) => X_BG,
-                }
-            } else if hovered {
-                TAB_HOVER
-            } else {
-                TAB_BG
-            };
-            let (x, y, w, h) = (p(sx), p(6.0), p(sw - 4.0), p(BAR) - p(6.0));
-            cv.round_rect(x, y, w, h, p(7.0), bg, false);
-            if t.group != 0 && (matches!(t.kind, Kind::X(_)) || has_kids(t.group)) {
-                cv.fill(x + p(8.0), y, w - p(16.0), p(2.0), group_color(t.group));
-            }
-            let old = cv.clip;
-            cv.clip = [x, y, x + w, y + h];
-            let base = y + p(18.5);
-            let ic = if t.group != 0 { group_color(t.group) } else { DIM_TEXT };
-            let tx = match t.kind {
-                Kind::Term { .. } => {
-                    cv.text(&self.kit, MONO + 1, 11.0 * s as f32, x + p(10.0), base, ">_", ic, p(30.0));
-                    x + p(32.0)
-                }
-                Kind::X(_) => {
-                    let (ix, iy, iw, ih) = (x + p(10.0), y + p(9.5), p(15.0), p(12.0));
-                    cv.fill(ix, iy, iw, ih, ic);
-                    cv.fill(ix + p(1.5), iy + p(3.5), iw - p(3.0), ih - p(5.0), bg);
-                    x + p(32.0)
-                }
-            };
-            let title = self.title_of(t);
-            let max = x + w - tx - p(26.0);
-            let face = if active { SANS_BOLD } else { SANS };
-            cv.text(&self.kit, face, 12.5 * s as f32, tx, base, &title, if active { TEXT } else { DIM_TEXT }, max);
-            if active || hovered {
-                let cx = x + w - p(24.0);
-                if self.hover_bar == BarHit::Close(i) {
-                    cv.round_rect(cx, y + p(6.0), p(18.0), p(18.0), p(5.0), TAB_HOVER, true);
-                }
-                cv.text(&self.kit, SANS, 15.0 * s as f32, cx + p(4.0), y + p(20.5), "×", DIM_TEXT, p(18.0));
-            }
-            cv.clip = old;
-        }
-        let px = p(plus);
-        if self.hover_bar == BarHit::Plus {
-            cv.round_rect(px, p(9.0), p(26.0), p(24.0), p(6.0), TAB_HOVER, true);
-        }
-        cv.text(&self.kit, SANS, 20.0 * s as f32, px + p(6.5), p(28.0), "+", DIM_TEXT, p(26.0));
-    }
 
     fn draw_x(&self, cv: &mut Canvas, top: u32, frame: bool) {
         let Some(w) = self.srv.wins.get(&top) else { return };
@@ -1109,85 +1113,114 @@ impl WebApp {
         self.srv.compose_into(top, cv.d, cw, x0, y0, cv.clip);
     }
 
-    /// Render the frame if dirty; returns true when RGBA buffer was updated.
-    pub fn render(&mut self) -> bool {
-        if !self.dirty {
-            return false;
-        }
-        self.dirty = false;
+    /// Render surface `sid` if dirty; returns true when its RGBA buffer updated.
+    pub fn render_surface(&mut self, sid: u32) -> bool {
         let s = self.scale;
-        let (fw, fh) = ((self.logical_w * s as f64).round() as i32, (self.logical_h * s as f64).round() as i32);
-        let mut frame = std::mem::take(&mut self.frame);
-        frame.resize((fw * fh).max(1) as usize, 0);
-        {
-            let mut cv = Canvas::new(fw, fh, &mut frame);
-            self.draw_bar(&mut cv);
-            let top = (BAR * s as f64).round() as i32;
-            cv.clip = [0, top, fw, fh];
-            match self.tabs.get(self.active).map(|t| (&t.kind, t.id)) {
-                Some((Kind::Term { term, .. }, _)) => {
-                    cv.fill(0, top, fw, fh - top, TERM_BG);
+        if sid == TERM_SURFACE {
+            if !self.term_fb.dirty {
+                return false;
+            }
+            self.term_fb.dirty = false;
+            let (fw, fh) = (
+                (self.term_fb.logical_w * s as f64).round() as i32,
+                (self.term_fb.logical_h * s as f64).round() as i32,
+            );
+            let mut frame = std::mem::take(&mut self.term_fb.frame);
+            frame.resize((fw * fh).max(1) as usize, 0);
+            {
+                let mut cv = Canvas::new(fw, fh, &mut frame);
+                cv.fill(0, 0, fw, fh, TERM_BG);
+                if let Some(term) = self.term.as_ref() {
                     let pad = (PAD * s as f64).round() as i32;
-                    term.render(&self.kit, &mut cv, pad, top + pad, self.cell, self.focused);
-                }
-                Some((Kind::X(w), id)) => {
-                    let hole = self.srv.wins.get(w).and_then(|x| {
-                        let (pw, ph) = self.srv.top_size(*w)?;
-                        Some([x.x * s, x.y * s, x.x * s + pw, x.y * s + ph])
-                    });
-                    cv.fill_around([0, top, fw, fh], hole, X_BG);
-                    self.draw_x(&mut cv, *w, false);
-                    for &(d, tab) in &self.dialogs {
-                        if tab == id {
-                            self.draw_x(&mut cv, d, true);
-                        }
-                    }
-                }
-                None => {
-                    cv.fill(0, top, fw, fh - top, TERM_BG);
-                    let msg = if self.connected {
-                        "Click + to open a terminal tab"
+                    term.render(&self.kit, &mut cv, pad, pad, self.cell, self.term_focused);
+                } else {
+                    let msg = if self.session_ended {
+                        "Shell exited"
+                    } else if self.connected {
+                        "Starting shell…"
                     } else {
                         "Connecting to device…"
                     };
                     let tw = self.kit.text_width(SANS, 14.0 * s as f32, msg);
                     let tx = ((fw as f32 - tw) / 2.0).max(16.0) as i32;
-                    let ty = top + (fh - top) / 2;
+                    let ty = fh / 2;
                     cv.text(&self.kit, SANS, 14.0 * s as f32, tx, ty, msg, DIM_TEXT, fw - 32);
                 }
             }
-            cv.clip = [0, 0, fw, fh];
+            self.term_fb.finish_rgba(frame, fw, fh);
+            return true;
+        }
+
+        let (fw, fh, mut frame) = {
+            let Some(surf) = self.x_surfaces.get_mut(&sid) else {
+                return false;
+            };
+            if !surf.fb.dirty {
+                return false;
+            }
+            surf.fb.dirty = false;
+            let fw = (surf.fb.logical_w * s as f64).round() as i32;
+            let fh = (surf.fb.logical_h * s as f64).round() as i32;
+            (fw, fh, std::mem::take(&mut surf.fb.frame))
+        };
+        frame.resize((fw * fh).max(1) as usize, 0);
+        {
+            let mut cv = Canvas::new(fw, fh, &mut frame);
+            let hole = self.srv.wins.get(&sid).and_then(|x| {
+                let (pw, ph) = self.srv.top_size(sid)?;
+                Some([x.x * s, x.y * s, x.x * s + pw, x.y * s + ph])
+            });
+            cv.fill_around([0, 0, fw, fh], hole, X_BG);
+            self.draw_x(&mut cv, sid, false);
+            for &(d, owner) in &self.dialogs {
+                if owner == sid {
+                    self.draw_x(&mut cv, d, true);
+                }
+            }
             if let Some(root) = self.srv.wins.get(&ROOT) {
                 for &c in &root.children {
-                    if self.overlays.contains(&c) && self.srv.viewable(c) {
+                    if self.overlays.iter().any(|&(o, owner)| o == c && owner == sid)
+                        && self.srv.viewable(c)
+                    {
                         self.draw_x(&mut cv, c, false);
                     }
                 }
             }
         }
-        self.rgba.resize(frame.len() * 4, 255);
-        for (i, &px) in frame.iter().enumerate() {
-            let o = i * 4;
-            self.rgba[o] = (px >> 16) as u8;
-            self.rgba[o + 1] = (px >> 8) as u8;
-            self.rgba[o + 2] = px as u8;
-            self.rgba[o + 3] = 255;
+        if let Some(surf) = self.x_surfaces.get_mut(&sid) {
+            surf.fb.finish_rgba(frame, fw, fh);
         }
-        self.frame = frame;
-        self.frame_size = (fw, fh);
         true
     }
 
-    pub fn fb_ptr(&self) -> *const u8 {
-        self.rgba.as_ptr()
+    pub fn fb_ptr(&self, sid: u32) -> *const u8 {
+        if sid == TERM_SURFACE {
+            self.term_fb.rgba.as_ptr()
+        } else {
+            self.x_surfaces
+                .get(&sid)
+                .map_or(std::ptr::null(), |s| s.fb.rgba.as_ptr())
+        }
     }
 
-    pub fn fb_w(&self) -> u32 {
-        self.frame_size.0.max(0) as u32
+    pub fn fb_w(&self, sid: u32) -> u32 {
+        if sid == TERM_SURFACE {
+            self.term_fb.frame_size.0.max(0) as u32
+        } else {
+            self.x_surfaces
+                .get(&sid)
+                .map_or(0, |s| s.fb.frame_size.0.max(0) as u32)
+        }
     }
 
-    pub fn fb_h(&self) -> u32 {
-        self.frame_size.1.max(0) as u32
+    pub fn fb_h(&self, sid: u32) -> u32 {
+        if sid == TERM_SURFACE {
+            self.term_fb.frame_size.1.max(0) as u32
+        } else {
+            self.x_surfaces
+                .get(&sid)
+                .map_or(0, |s| s.fb.frame_size.1.max(0) as u32)
+        }
     }
 }
 
@@ -1264,22 +1297,7 @@ fn base64_encode(input: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn x11_client_opens_tab_beside_terminal_and_renders() {
-        let mut app = WebApp::new(800.0, 600.0, 1);
-        let cookie = [0x42u8; 16];
-        let mut hello = vec![S_HELLO];
-        hello.extend_from_slice(&cookie);
-        hello.extend_from_slice(b"testbox");
-        app.on_ws_msg(&hello);
-        assert_eq!(app.tabs.len(), 1);
-
-        // Device assigns display :10 to term 1
-        app.on_ws_msg(&msg_u32_u32(S_TERM_OPENED, 1, 10));
-        // Device notifies an X11 client connected on display :10
-        app.on_ws_msg(&msg_u32_u32(S_X11_OPEN, 7, 10));
-
-        // Build X11 setup handshake with MIT-MAGIC-COOKIE-1
+    fn x11_setup(cookie: &[u8; 16]) -> Vec<u8> {
         let auth_name = b"MIT-MAGIC-COOKIE-1";
         let mut setup = Vec::new();
         setup.push(b'l');
@@ -1293,13 +1311,27 @@ mod tests {
         while setup.len() % 4 != 0 {
             setup.push(0);
         }
-        setup.extend_from_slice(&cookie);
-        app.on_ws_msg(&msg_u32_bytes(S_X11_DATA, 7, &setup));
+        setup.extend_from_slice(cookie);
+        setup
+    }
 
-        // CreateWindow (opcode 1, len 8 words) + MapWindow (opcode 8, len 2 words)
+    #[test]
+    fn x11_client_opens_independent_surface_and_renders_with_terminal() {
+        let mut app = WebApp::new(800.0, 600.0, 1);
+        let cookie = [0x42u8; 16];
+        let mut hello = vec![S_HELLO];
+        hello.extend_from_slice(&cookie);
+        hello.extend_from_slice(b"testbox");
+        app.on_ws_msg(&hello);
+        assert!(app.term.is_some());
+
+        app.on_ws_msg(&msg_u32_u32(S_TERM_OPENED, TERM_ID, 10));
+        app.on_ws_msg(&msg_u32_u32(S_X11_OPEN, 7, 10));
+        app.on_ws_msg(&msg_u32_bytes(S_X11_DATA, 7, &x11_setup(&cookie)));
+
         let wid: u32 = 1u32 << crate::proto::CLIENT_SHIFT | 1;
         let mut reqs = Vec::new();
-        // CreateWindow: depth=0, len=8, wid, parent=ROOT, x=0, y=0, w=200, h=150, bw=0, class=1(InputOutput), visual=0, value_mask=0
+        // CreateWindow + MapWindow
         reqs.extend_from_slice(&[1, 0]);
         reqs.extend_from_slice(&8u16.to_le_bytes());
         reqs.extend_from_slice(&wid.to_le_bytes());
@@ -1312,18 +1344,24 @@ mod tests {
         reqs.extend_from_slice(&1u16.to_le_bytes());
         reqs.extend_from_slice(&0u32.to_le_bytes());
         reqs.extend_from_slice(&0u32.to_le_bytes());
-        // MapWindow: opcode 8, pad, len=2, wid
         reqs.extend_from_slice(&[8, 0]);
         reqs.extend_from_slice(&2u16.to_le_bytes());
         reqs.extend_from_slice(&wid.to_le_bytes());
         app.on_ws_msg(&msg_u32_bytes(S_X11_DATA, 7, &reqs));
 
-        // X11 window should have opened as tab 1 (grouped with terminal tab 0) and become active
-        assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.active, 1);
-        assert_eq!(app.tabs[1].group, app.tabs[0].group);
-        assert!(matches!(app.tabs[1].kind, Kind::X(w) if w == wid));
-        assert!(app.render());
-        assert_eq!((app.fb_w(), app.fb_h()), (800, 600));
+        assert!(app.x_surfaces.contains_key(&wid));
+
+        // Terminal and X11 surface render independently at different viewport sizes.
+        app.resize_surface(wid, 640.0, 480.0);
+        assert!(app.render_surface(TERM_SURFACE));
+        assert_eq!((app.fb_w(TERM_SURFACE), app.fb_h(TERM_SURFACE)), (800, 600));
+        assert!(app.render_surface(wid));
+        assert_eq!((app.fb_w(wid), app.fb_h(wid)), (640, 480));
+
+        // Closing the X11 surface disconnects client without closing the terminal.
+        app.close_surface(wid);
+        app.on_ws_msg(&msg_u32(S_X11_CLOSE, 7));
+        assert!(!app.x_surfaces.contains_key(&wid));
+        assert!(app.term.is_some());
     }
 }

@@ -23,11 +23,43 @@
     outline: none;
     touch-action: none;
   }
-  #status {
+  #inline-bar {
+    position: fixed;
+    top: 10px;
+    right: 12px;
+    padding: 5px 8px 5px 12px;
+    border-radius: 8px;
+    background: rgba(26, 29, 35, 0.92);
+    border: 1px solid #2e3440;
+    font-size: 12px;
+    color: #eef1f5;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    z-index: 20;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  }
+  #inline-bar.hidden { display: none; }
+  #inline-title {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    margin-right: 4px;
+  }
+  #hud {
     position: fixed;
     right: 12px;
     bottom: 12px;
-    padding: 6px 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    z-index: 20;
+  }
+  .pill {
+    padding: 6px 10px 6px 12px;
     border-radius: 8px;
     background: rgba(26, 29, 35, 0.94);
     border: 1px solid #2e3440;
@@ -36,27 +68,62 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    z-index: 10;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
   }
-  #status.hidden { display: none; }
-  #status button {
-    background: #61afef;
-    color: #0f1115;
-    border: none;
+  .pill.hidden { display: none; }
+  .pill-title {
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #eef1f5;
+    font-weight: 600;
+  }
+  .btn {
+    background: #2c323c;
+    color: #eef1f5;
+    border: 1px solid #3e4451;
     border-radius: 5px;
     padding: 3px 8px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
   }
-  #status button:hover { background: #7fc1ff; }
+  .btn:hover { background: #3a414e; }
+  .btn-primary {
+    background: #61afef;
+    color: #0f1115;
+    border-color: #61afef;
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: #7fc1ff; border-color: #7fc1ff; }
+  .btn-close {
+    background: transparent;
+    border: none;
+    color: #8f98a8;
+    font-size: 15px;
+    line-height: 1;
+    padding: 2px 5px;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .btn-close:hover { background: #2c323c; color: #eef1f5; }
 </style>
 </head>
 <body>
 <canvas id="screen" tabindex="0"></canvas>
-<div id="status">
-  <span id="status-text">Loading crystalX…</span>
-  <button id="reconnect" style="display:none">Reconnect</button>
+<div id="inline-bar" class="hidden">
+  <span id="inline-title"></span>
+  <button id="inline-term" class="btn" type="button">Terminal</button>
+  <button id="inline-popout" class="btn btn-primary" type="button">Open in tab</button>
+  <button id="inline-close" class="btn-close" type="button" title="Close window">&times;</button>
+</div>
+<div id="hud">
+  <div id="x11-toasts"></div>
+  <div id="status" class="pill">
+    <span id="status-text">Loading crystalX…</span>
+    <button id="reconnect" class="btn btn-primary" type="button" style="display:none">Reconnect</button>
+  </div>
 </div>
 <script type="module" src="/app.js"></script>
 </body>
