@@ -21,9 +21,20 @@ pub const TERM_SURFACE: u32 = 0;
 const PAD: f64 = 6.0;
 const FONT_PT: f32 = 13.0;
 const TERM_ID: u32 = 1;
+const MIN_W: f64 = 320.0;
+const MIN_H: f64 = 200.0;
+const MAX_DIM: f64 = 8192.0;
+const MAX_WHEEL_DELTA: f64 = 4000.0;
 
 const X_BG: u32 = 0x0d0f12;
 const DIM_TEXT: u32 = 0x8f98a8;
+
+fn clamp_dim(v: f64, min: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.clamp(min, MAX_DIM))
+}
 
 fn mod_bits(m: u8) -> u16 {
     ((m & MOD_SHIFT) != 0) as u16
@@ -60,8 +71,8 @@ struct SurfaceBuf {
 impl SurfaceBuf {
     fn new(w: f64, h: f64) -> Self {
         SurfaceBuf {
-            logical_w: w.max(320.0),
-            logical_h: h.max(200.0),
+            logical_w: clamp_dim(w, MIN_W).unwrap_or(800.0),
+            logical_h: clamp_dim(h, MIN_H).unwrap_or(600.0),
             frame: Vec::new(),
             rgba: Vec::new(),
             frame_size: (0, 0),
@@ -144,8 +155,8 @@ pub struct WebApp {
 impl WebApp {
     pub fn new(logical_w: f64, logical_h: f64, scale: i32) -> WebApp {
         let scale = scale.clamp(1, 4);
-        let logical_w = logical_w.max(320.0);
-        let logical_h = logical_h.max(200.0);
+        let logical_w = clamp_dim(logical_w, MIN_W).unwrap_or(800.0);
+        let logical_h = clamp_dim(logical_h, MIN_H).unwrap_or(600.0);
         let screen = (logical_w.round() as i32, logical_h.round() as i32);
         let mm = (screen.0 * 254 / 960, screen.1 * 254 / 960);
         let mut srv = Server::new(scale, screen, mm);
@@ -225,9 +236,20 @@ impl WebApp {
         web_host::ws_send(&msg_u32_u16_u16(C_OPEN_TERM, TERM_ID, cols as u16, rows as u16));
     }
 
+    pub fn mark_dirty(&mut self, sid: u32) {
+        if sid == TERM_SURFACE {
+            self.term_fb.dirty = true;
+        } else if let Some(s) = self.x_surfaces.get_mut(&sid) {
+            s.fb.dirty = true;
+        }
+    }
+
     pub fn resize_surface(&mut self, sid: u32, logical_w: f64, logical_h: f64) {
-        let logical_w = logical_w.max(320.0);
-        let logical_h = logical_h.max(200.0);
+        let (Some(logical_w), Some(logical_h)) =
+            (clamp_dim(logical_w, MIN_W), clamp_dim(logical_h, MIN_H))
+        else {
+            return;
+        };
         if sid == TERM_SURFACE {
             if (logical_w - self.term_fb.logical_w).abs() < 0.5
                 && (logical_h - self.term_fb.logical_h).abs() < 0.5
@@ -298,12 +320,19 @@ impl WebApp {
 
     pub fn on_ws_closed(&mut self) {
         self.connected = false;
+        self.term = None;
+        self.term_display = None;
+        self.term_pressed = false;
         self.term_fb.dirty = true;
+        let cids: Vec<u32> = self.srv.conns.drain().map(|(_, cid)| cid).collect();
+        for cid in cids {
+            self.srv.close_client(cid);
+        }
         let xs: Vec<u32> = self.x_surfaces.keys().copied().collect();
         self.x_surfaces.clear();
         self.dialogs.clear();
         self.overlays.clear();
-        self.focused_x = None;
+        self.set_x_focus(None);
         self.last_x_surface = None;
         for sid in xs {
             web_host::surface_close(sid);
@@ -415,10 +444,12 @@ impl WebApp {
         }
         let top = self.srv.toplevel_of(win);
         if self.x_surfaces.contains_key(&top) {
-            Some(top)
-        } else {
-            None
+            return Some(top);
         }
+        if let Some(&(_, owner)) = self.dialogs.iter().find(|d| d.0 == top) {
+            return Some(owner);
+        }
+        self.overlays.iter().find(|o| o.0 == top).map(|&(_, owner)| owner)
     }
 
     fn set_x_focus(&mut self, next: Option<u32>) {
@@ -472,6 +503,24 @@ impl WebApp {
     }
 
     fn overlay_owner(&self, top: u32) -> Option<u32> {
+        // Prefer a surface belonging to the same X11 client first so tooltips
+        // and popup menus never render inside a different application's tab.
+        if let Some(client_id) = self.srv.wins.get(&top).map(|w| w.owner) {
+            if let Some(last) = self.last_x_surface {
+                if self.x_surfaces.contains_key(&last)
+                    && self.srv.wins.get(&last).is_some_and(|w| w.owner == client_id)
+                {
+                    return Some(last);
+                }
+            }
+            if let Some(&owner) = self
+                .x_surfaces
+                .keys()
+                .find(|&&w| self.srv.wins.get(&w).is_some_and(|win| win.owner == client_id))
+            {
+                return Some(owner);
+            }
+        }
         if let Some(last) = self.last_x_surface {
             if self.x_surfaces.contains_key(&last) {
                 return Some(last);
@@ -565,6 +614,9 @@ impl WebApp {
                 if s.over == XOver::X(top) {
                     s.over = XOver::Nothing;
                 }
+                if s.pressed == Some(XOver::X(top)) {
+                    s.pressed = None;
+                }
                 s.fb.dirty = true;
             }
         }
@@ -581,13 +633,13 @@ impl WebApp {
                 if s.over == XOver::X(top) {
                     s.over = XOver::Nothing;
                 }
+                if s.pressed == Some(XOver::X(top)) {
+                    s.pressed = None;
+                }
                 s.fb.dirty = true;
             }
             if self.focused_x == Some(top) {
-                self.focused_x = None;
-                if refocus {
-                    self.set_x_focus(Some(next));
-                }
+                self.set_x_focus(if refocus { Some(next) } else { None });
             }
             return;
         }
@@ -600,7 +652,7 @@ impl WebApp {
             if self.focused_x == Some(top)
                 || self.focused_x.is_some_and(|f| removed_dialogs.contains(&f))
             {
-                self.focused_x = None;
+                self.set_x_focus(None);
             }
             if self.last_x_surface == Some(top) {
                 self.last_x_surface = self.x_surfaces.keys().next().copied();
@@ -702,16 +754,29 @@ impl WebApp {
     fn update_x_cursor(&mut self, sid: u32) {
         let Some(over) = self.x_surfaces.get(&sid).map(|s| s.over) else { return };
         let css = match over {
-            XOver::X(_) => match self.srv.current_cursor().as_deref() {
-                Some(Cursor::Shape(g)) => ui::cursor_css(*g).to_string(),
-                Some(Cursor::Image { w, h, hx, hy, rgba, scale }) => {
-                    let s = (*scale).max(1) as u32;
-                    let (small, lw, lh, lhx, lhy) = ui::cursor_rgba(*w, *h, *hx, *hy, rgba, s);
-                    let png = encode_rgba_png(lw as u32, lh as u32, &small);
-                    format!("url(data:image/png;base64,{}) {} {}, auto", base64_encode(&png), lhx, lhy)
+            XOver::X(_) => {
+                let shown_owner = self.owner_of(self.srv.input.cursor_shown.0);
+                let cur = if shown_owner == Some(sid) {
+                    self.srv.current_cursor()
+                } else {
+                    None
+                };
+                match cur.as_deref() {
+                    Some(Cursor::Shape(g)) => ui::cursor_css(*g).to_string(),
+                    Some(Cursor::Image { w, h, hx, hy, rgba, scale }) => {
+                        let s = (*scale).max(1) as u32;
+                        let (small, lw, lh, lhx, lhy) = ui::cursor_rgba(*w, *h, *hx, *hy, rgba, s);
+                        let png = encode_rgba_png(lw as u32, lh as u32, &small);
+                        format!(
+                            "url(data:image/png;base64,{}) {} {}, auto",
+                            base64_encode(&png),
+                            lhx,
+                            lhy
+                        )
+                    }
+                    None => "default".to_string(),
                 }
-                None => "default".to_string(),
-            },
+            }
             XOver::Root | XOver::Nothing => "default".to_string(),
         };
         if let Some(s) = self.x_surfaces.get_mut(&sid) {
@@ -756,13 +821,14 @@ impl WebApp {
         }
     }
 
+    fn grab_for_surface(&self, sid: u32) -> Option<u32> {
+        let g = self.srv.input.grab.as_ref()?;
+        (self.owner_of(g.win) == Some(sid)).then(|| self.srv.toplevel_of(g.win))
+    }
+
     fn active_x_top(&self, sid: u32) -> Option<u32> {
         let s = self.x_surfaces.get(&sid)?;
-        self.srv
-            .input
-            .grab
-            .as_ref()
-            .map(|g| self.srv.toplevel_of(g.win))
+        self.grab_for_surface(sid)
             .or(match s.pressed {
                 Some(XOver::X(w)) => Some(w),
                 _ => None,
@@ -818,7 +884,7 @@ impl WebApp {
             (old, s.pressed)
         };
 
-        if self.srv.input.grab.is_some() || matches!(pressed, Some(XOver::X(_))) {
+        if self.grab_for_surface(sid).is_some() || matches!(pressed, Some(XOver::X(_))) {
             if let Some(top) = self.active_x_top(sid) {
                 self.send_x_motion(top, x, y);
                 self.sync();
@@ -895,12 +961,10 @@ impl WebApp {
             if let Some(s) = self.x_surfaces.get_mut(&sid) {
                 s.over = over;
             }
-            if self.srv.input.grab.is_some() {
-                if let Some(top) = self.active_x_top(sid) {
-                    self.send_x_motion(top, ptr.0, ptr.1);
-                    self.srv.input_button(top, xbtn, true);
-                    self.sync();
-                }
+            if let Some(top) = self.grab_for_surface(sid) {
+                self.send_x_motion(top, ptr.0, ptr.1);
+                self.srv.input_button(top, xbtn, true);
+                self.sync();
                 return;
             }
             if let Some(s) = self.x_surfaces.get_mut(&sid) {
@@ -926,16 +990,24 @@ impl WebApp {
             }
         } else {
             let was = self.x_surfaces.get_mut(&sid).and_then(|s| s.pressed.take());
-            if self.srv.input.grab.is_some() || matches!(was, Some(XOver::X(_))) {
-                if let Some(top) = self.active_x_top(sid) {
-                    self.srv.input_button(top, xbtn, false);
-                    self.sync();
-                }
+            let target = self.grab_for_surface(sid).or(match was {
+                Some(XOver::X(w)) => Some(w),
+                _ => None,
+            });
+            if let Some(top) = target {
+                self.send_x_motion(top, ptr.0, ptr.1);
+                self.srv.input_button(top, xbtn, false);
+                self.sync();
             }
         }
     }
 
     pub fn on_wheel(&mut self, sid: u32, dx: f64, dy: f64, mods: u8) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let dx = dx.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
+        let dy = dy.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
         self.mods = mods;
         self.srv.input_mods(mod_bits(mods));
         if sid == TERM_SURFACE {
@@ -958,6 +1030,7 @@ impl WebApp {
 
         let Some(ptr) = self.x_surfaces.get(&sid).map(|s| s.ptr) else { return };
         if let XOver::X(top) = self.hit_x(sid, ptr.0, ptr.1) {
+            self.send_x_motion(top, ptr.0, ptr.1);
             let (mut sx, mut sy) = self.x_surfaces.get(&sid).map(|s| s.scroll).unwrap_or((0.0, 0.0));
             sx += dx;
             sy += dy;
@@ -992,9 +1065,9 @@ impl WebApp {
                 if let Some(term) = self.term.as_ref() {
                     if let Some(sel) = term.selected_text() {
                         web_host::set_clipboard(&sel);
-                        return;
                     }
                 }
+                return;
             }
             if !pressed {
                 return;
@@ -1049,8 +1122,15 @@ impl WebApp {
     }
 
     pub fn on_focus(&mut self, sid: u32, focused: bool) {
+        if !focused {
+            self.mods = 0;
+            self.srv.input_mods(0);
+        }
         if sid == TERM_SURFACE {
             self.term_focused = focused;
+            if !focused {
+                self.term_pressed = false;
+            }
             if focused {
                 self.set_x_focus(None);
                 self.sync();
@@ -1067,6 +1147,9 @@ impl WebApp {
         let key_top = match self.x_surfaces.get_mut(&sid) {
             Some(s) => {
                 s.focused = focused;
+                if !focused {
+                    s.pressed = None;
+                }
                 s.fb.dirty = true;
                 s.key_top
             }
@@ -1125,8 +1208,11 @@ impl WebApp {
                 (self.term_fb.logical_w * s as f64).round() as i32,
                 (self.term_fb.logical_h * s as f64).round() as i32,
             );
+            let Some(pixels) = fw.checked_mul(fh).filter(|&p| p > 0) else {
+                return false;
+            };
             let mut frame = std::mem::take(&mut self.term_fb.frame);
-            frame.resize((fw * fh).max(1) as usize, 0);
+            frame.resize(pixels as usize, 0);
             {
                 let mut cv = Canvas::new(fw, fh, &mut frame);
                 cv.fill(0, 0, fw, fh, TERM_BG);
@@ -1163,7 +1249,10 @@ impl WebApp {
             let fh = (surf.fb.logical_h * s as f64).round() as i32;
             (fw, fh, std::mem::take(&mut surf.fb.frame))
         };
-        frame.resize((fw * fh).max(1) as usize, 0);
+        let Some(pixels) = fw.checked_mul(fh).filter(|&p| p > 0) else {
+            return false;
+        };
+        frame.resize(pixels as usize, 0);
         {
             let mut cv = Canvas::new(fw, fh, &mut frame);
             let hole = self.srv.wins.get(&sid).and_then(|x| {
@@ -1363,5 +1452,38 @@ mod tests {
         app.on_ws_msg(&msg_u32(S_X11_CLOSE, 7));
         assert!(!app.x_surfaces.contains_key(&wid));
         assert!(app.term.is_some());
+        assert_eq!(app.focused_x, None);
+    }
+
+    #[test]
+    fn non_finite_inputs_and_ctrl_shift_c_are_handled_safely() {
+        let mut app = WebApp::new(800.0, 600.0, 1);
+        let mut hello = vec![S_HELLO];
+        hello.extend_from_slice(&[0x11u8; 16]);
+        hello.extend_from_slice(b"testbox");
+        app.on_ws_msg(&hello);
+
+        // Non-finite or huge dimensions must not panic or wrap.
+        app.resize_surface(TERM_SURFACE, f64::INFINITY, f64::NAN);
+        app.resize_surface(TERM_SURFACE, 1e9, 1e9);
+        assert!(app.term_fb.logical_w <= MAX_DIM);
+        assert!(app.term_fb.logical_h <= MAX_DIM);
+        assert!(app.render_surface(TERM_SURFACE));
+
+        // NaN / huge wheel deltas must not poison scroll or spin.
+        app.on_wheel(TERM_SURFACE, f64::NAN, f64::INFINITY, 0);
+        app.on_wheel(TERM_SURFACE, 0.0, 1e9, 0);
+
+        // Ctrl+Shift+C without selection must not fall through to SIGINT.
+        app.on_key(TERM_SURFACE, "KeyC", "C", true, false, MOD_CTRL | MOD_SHIFT);
+
+        // Blur clears modifier state.
+        app.mods = MOD_CTRL;
+        app.on_focus(TERM_SURFACE, false);
+        assert_eq!(app.mods, 0);
+
+        // WS close tears down terminal and X11 state cleanly.
+        app.on_ws_closed();
+        assert!(app.term.is_none());
     }
 }

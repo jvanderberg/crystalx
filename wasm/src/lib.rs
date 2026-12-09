@@ -19,7 +19,10 @@ fn with_app<R>(f: impl FnOnce(&mut WebApp) -> R) -> Option<R> {
 
 #[no_mangle]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut buf = Vec::<u8>::with_capacity(len);
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
     ptr
@@ -135,6 +138,11 @@ pub unsafe extern "C" fn wasm_clipboard(ptr: *const u8, len: usize) {
 #[no_mangle]
 pub extern "C" fn wasm_surface_focus(sid: u32, focused: u8) {
     with_app(|a| a.on_focus(sid, focused != 0));
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_surface_mark_dirty(sid: u32) {
+    with_app(|a| a.mark_dirty(sid));
 }
 
 #[no_mangle]
