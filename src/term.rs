@@ -348,86 +348,90 @@ impl TermTab {
     /// The grid at (x0, y0) in device pixels.
     pub fn render(&self, kit: &Kit, cv: &mut Canvas, x0: i32, y0: i32, cell: CellSize, focused: bool) {
         let t = self.term.lock();
-        let content = t.renderable_content();
-        let colors = content.colors;
-        let off = content.display_offset as i32;
-        let resolve = |c: Color| -> u32 {
-            match c {
-                Color::Spec(v) => rgb(v),
-                Color::Named(n) => colors[n as usize].map_or_else(|| palette(n as usize), rgb),
-                Color::Indexed(i) => colors[i as usize].map_or_else(|| palette(i as usize), rgb),
+        render_term(&t, self.rows, kit, cv, x0, y0, cell, focused);
+    }
+}
+
+fn render_term<T: EventListener>(term: &Term<T>, rows: usize, kit: &Kit, cv: &mut Canvas, x0: i32, y0: i32, cell: CellSize, focused: bool) {
+    let content = term.renderable_content();
+    let colors = content.colors;
+    let off = content.display_offset as i32;
+    let resolve = |c: Color| -> u32 {
+        match c {
+            Color::Spec(v) => rgb(v),
+            Color::Named(n) => colors[n as usize].map_or_else(|| palette(n as usize), rgb),
+            Color::Indexed(i) => colors[i as usize].map_or_else(|| palette(i as usize), rgb),
+        }
+    };
+    let bg_default = colors[NamedColor::Background as usize].map_or(BG, rgb);
+    let sel = content.selection;
+    let cursor = content.cursor;
+    for ind in content.display_iter {
+        let row = ind.point.line.0 + off;
+        let col = ind.point.column.0 as i32;
+        let cellv = ind.cell;
+        if row < 0 || row >= rows as i32 {
+            continue;
+        }
+        let f = cellv.flags;
+        if f.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let mut fg = resolve(cellv.fg);
+        let mut bg = resolve(cellv.bg);
+        if f.contains(Flags::DIM) {
+            fg = mix(bg_default, fg, 170);
+        }
+        if f.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if f.contains(Flags::HIDDEN) {
+            fg = bg;
+        }
+        let selected = sel.as_ref().is_some_and(|s| s.contains(ind.point));
+        if selected {
+            bg = SELECTION;
+        }
+        let wide = if f.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+        let (x, y) = (x0 + col * cell.w, y0 + row * cell.h);
+        let w = cell.w * wide;
+        let is_cursor = cursor.point == ind.point && cursor.shape != CursorShape::Hidden;
+        if bg != bg_default {
+            cv.fill(x, y, w, cell.h, bg);
+        }
+        if is_cursor && focused && cursor.shape == CursorShape::Block {
+            cv.fill(x, y, w, cell.h, colors[NamedColor::Cursor as usize].map_or(CURSOR, rgb));
+            fg = bg_default;
+        }
+        let c = cellv.c;
+        if c != ' ' && c != '\t' && c != '\0' && !cv.box_char(c, x, y, w, cell.h, fg) {
+            let face = MONO + f.contains(Flags::BOLD) as usize + 2 * f.contains(Flags::ITALIC) as usize;
+            if let Some(fc) = kit.face_for(face, c) {
+                let g = kit.glyph(fc, cell.px, c);
+                // centred in its cell(s), whatever the face's width
+                let dx = ((w as f32 - g.adv) / 2.0).round() as i32;
+                cv.glyph(&g, x + dx, y + cell.ascent, fg);
             }
-        };
-        let bg_default = colors[NamedColor::Background as usize].map_or(BG, rgb);
-        let sel = content.selection;
-        let cursor = content.cursor;
-        for ind in content.display_iter {
-            let row = ind.point.line.0 + off;
-            let col = ind.point.column.0 as i32;
-            let cellv = ind.cell;
-            if row < 0 || row >= self.rows as i32 {
-                continue;
-            }
-            let f = cellv.flags;
-            if f.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let mut fg = resolve(cellv.fg);
-            let mut bg = resolve(cellv.bg);
-            if f.contains(Flags::DIM) {
-                fg = mix(bg_default, fg, 170);
-            }
-            if f.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if f.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
-            let selected = sel.as_ref().is_some_and(|s| s.contains(ind.point));
-            if selected {
-                bg = SELECTION;
-            }
-            let wide = if f.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-            let (x, y) = (x0 + col * cell.w, y0 + row * cell.h);
-            let w = cell.w * wide;
-            let is_cursor = cursor.point == ind.point && cursor.shape != CursorShape::Hidden;
-            if bg != bg_default {
-                cv.fill(x, y, w, cell.h, bg);
-            }
-            if is_cursor && focused && cursor.shape == CursorShape::Block {
-                cv.fill(x, y, w, cell.h, colors[NamedColor::Cursor as usize].map_or(CURSOR, rgb));
-                fg = bg_default;
-            }
-            let c = cellv.c;
-            if c != ' ' && c != '\t' && c != '\0' {
-                let face = MONO + f.contains(Flags::BOLD) as usize + 2 * f.contains(Flags::ITALIC) as usize;
-                if let Some(fc) = kit.face_for(face, c) {
-                    let g = kit.glyph(fc, cell.px, c);
-                    // centred in its cell(s), whatever the face's width
-                    let dx = ((w as f32 - g.adv) / 2.0).round() as i32;
-                    cv.glyph(&g, x + dx, y + cell.ascent, fg);
-                }
-            }
-            if f.intersects(Flags::ALL_UNDERLINES) {
-                cv.fill(x, y + cell.ascent + cell.h / 10, w, (cell.h / 16).max(1), fg);
-            }
-            if f.contains(Flags::STRIKEOUT) {
-                cv.fill(x, y + cell.ascent * 2 / 3, w, (cell.h / 16).max(1), fg);
-            }
-            if is_cursor {
-                let cc = colors[NamedColor::Cursor as usize].map_or(CURSOR, rgb);
-                let t = (cell.h / 12).max(1);
-                match cursor.shape {
-                    CursorShape::Block if focused => {}
-                    CursorShape::Beam => cv.fill(x, y, t.max(2), cell.h, cc),
-                    CursorShape::Underline => cv.fill(x, y + cell.h - t * 2, w, t * 2, cc),
-                    CursorShape::Hidden => {}
-                    _ => {
-                        cv.fill(x, y, w, t, cc);
-                        cv.fill(x, y + cell.h - t, w, t, cc);
-                        cv.fill(x, y, t, cell.h, cc);
-                        cv.fill(x + w - t, y, t, cell.h, cc);
-                    }
+        }
+        if f.intersects(Flags::ALL_UNDERLINES) {
+            cv.fill(x, y + cell.ascent + cell.h / 10, w, (cell.h / 16).max(1), fg);
+        }
+        if f.contains(Flags::STRIKEOUT) {
+            cv.fill(x, y + cell.ascent * 2 / 3, w, (cell.h / 16).max(1), fg);
+        }
+        if is_cursor {
+            let cc = colors[NamedColor::Cursor as usize].map_or(CURSOR, rgb);
+            let t = (cell.h / 12).max(1);
+            match cursor.shape {
+                CursorShape::Block if focused => {}
+                CursorShape::Beam => cv.fill(x, y, t.max(2), cell.h, cc),
+                CursorShape::Underline => cv.fill(x, y + cell.h - t * 2, w, t * 2, cc),
+                CursorShape::Hidden => {}
+                _ => {
+                    cv.fill(x, y, w, t, cc);
+                    cv.fill(x, y + cell.h - t, w, t, cc);
+                    cv.fill(x, y, t, cell.h, cc);
+                    cv.fill(x + w - t, y, t, cell.h, cc);
                 }
             }
         }
@@ -541,4 +545,42 @@ fn key_bytes(ev: &KeyEvent, mods: ModifiersState, mode: TermMode, option_is_meta
         return Some(esc(&c.to_string()));
     }
     ev.text.as_ref().map(|t| t.as_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    #[test]
+    fn box_drawing_spans_cell_padding_at_all_dpi_scales() {
+        let kit = Kit::new();
+        let notify: Notify = Arc::new(|_| {});
+        for scale in 1..=4 {
+            let cell = CellSize::new(&kit, 13.0, scale);
+            let mut term = Term::new(Config::default(), &Size { cols: 8, rows: 5 }, Listener { id: 0, notify: notify.clone() });
+            let mut proc: Processor = Processor::new();
+            proc.advance(&mut term, "\x1b[?25l┌──┬──┐\r\n│  │  │\r\n├──┼──┤\r\n│  │  │\r\n└──┴──┘".as_bytes());
+            let fw = cell.w * 8;
+            let fh = cell.h * 5;
+            let mut frame = vec![BG; (fw * fh) as usize];
+            {
+                let mut cv = Canvas::new(fw, fh, &mut frame);
+                render_term(&term, 5, &kit, &mut cv, 0, 0, cell, false);
+            }
+            let row1_mid = cell.h + cell.h / 2;
+            let left_xs: Vec<i32> = (0..cell.w).filter(|&x| frame[(row1_mid * fw + x) as usize] == FG).collect();
+            assert!(!left_xs.is_empty(), "scale {scale}: left border missing");
+            let top_ys: Vec<i32> = (0..cell.h).filter(|&y| frame[(y * fw + cell.w + cell.w / 2) as usize] == FG).collect();
+            let bot_ys: Vec<i32> = (4 * cell.h..5 * cell.h)
+                .filter(|&y| frame[(y * fw + cell.w + cell.w / 2) as usize] == FG)
+                .collect();
+            assert!(!top_ys.is_empty() && !bot_ys.is_empty());
+            for &x in &left_xs {
+                for y in top_ys[0]..=*bot_ys.last().unwrap() {
+                    assert_eq!(frame[(y * fw + x) as usize], FG, "scale {scale}: vertical gap at ({x}, {y})");
+                }
+            }
+        }
+    }
 }

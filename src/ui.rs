@@ -4,8 +4,7 @@
 //! frame put on the screen. Shared by both front ends.
 
 use crate::font::FACES;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::raster::Pt;
+use crate::raster::{aa_coverage, stroke, Pt};
 use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -417,6 +416,399 @@ impl<'a> Canvas<'a> {
         }
         pen.round() as i32
     }
+
+    /// Draw a Unicode box-drawing character (`U+2500..=U+257F`) geometrically so
+    /// lines span the full `w x h` cell without inter-row or inter-column gaps.
+    /// Returns `false` if `ch` is outside `U+2500..=U+257F`.
+    pub fn box_char(&mut self, ch: char, x: i32, y: i32, w: i32, h: i32, color: u32) -> bool {
+        let cp = ch as u32;
+        if !(0x2500..=0x257F).contains(&cp) {
+            return false;
+        }
+        if w <= 0 || h <= 0 {
+            return true;
+        }
+        let light = ((h + 7) / 16).clamp(1, (w / 3).max(1));
+        let heavy = (light * 2).clamp(light, (w * 2 / 3).max(light));
+        let b = BoxCtx { x, y, w, h, light, heavy, color };
+        match BOX_GLYPHS[(cp - 0x2500) as usize] {
+            BoxGlyph::Orth(u, r, d, l) => {
+                if u == Arm::D || r == Arm::D || d == Arm::D || l == Arm::D {
+                    b.double_axis(self, l, r, u, d, false);
+                    b.double_axis(self, u, d, l, r, true);
+                } else {
+                    b.single_axis(self, l, r, u, d, false);
+                    b.single_axis(self, u, d, l, r, true);
+                }
+            }
+            BoxGlyph::Dash(vert, is_heavy, count) => {
+                let thick = if is_heavy { heavy } else { light };
+                b.dashes(self, vert, count as i32, thick);
+            }
+            BoxGlyph::Arc(hd, vd) => b.arc(self, hd as i32, vd as i32),
+            BoxGlyph::Diag(ur_ll, ul_lr) => b.diag(self, ur_ll, ul_lr),
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    N,
+    L,
+    H,
+    D,
+}
+
+#[derive(Clone, Copy)]
+enum BoxGlyph {
+    Orth(Arm, Arm, Arm, Arm),
+    Dash(bool, bool, u8),
+    Arc(i8, i8),
+    Diag(bool, bool),
+}
+
+use Arm::{D, H, L, N};
+use BoxGlyph::{Arc, Dash, Diag, Orth};
+
+#[rustfmt::skip]
+const BOX_GLYPHS: [BoxGlyph; 128] = [
+    Orth(N, L, N, L),       // U+2500 ─
+    Orth(N, H, N, H),       // U+2501 ━
+    Orth(L, N, L, N),       // U+2502 │
+    Orth(H, N, H, N),       // U+2503 ┃
+    Dash(false, false, 3),  // U+2504 ┄
+    Dash(false, true, 3),   // U+2505 ┅
+    Dash(true, false, 3),   // U+2506 ┆
+    Dash(true, true, 3),    // U+2507 ┇
+    Dash(false, false, 4),  // U+2508 ┈
+    Dash(false, true, 4),   // U+2509 ┉
+    Dash(true, false, 4),   // U+250A ┊
+    Dash(true, true, 4),    // U+250B ┋
+    Orth(N, L, L, N),       // U+250C ┌
+    Orth(N, H, L, N),       // U+250D ┍
+    Orth(N, L, H, N),       // U+250E ┎
+    Orth(N, H, H, N),       // U+250F ┏
+    Orth(N, N, L, L),       // U+2510 ┐
+    Orth(N, N, L, H),       // U+2511 ┑
+    Orth(N, N, H, L),       // U+2512 ┒
+    Orth(N, N, H, H),       // U+2513 ┓
+    Orth(L, L, N, N),       // U+2514 └
+    Orth(L, H, N, N),       // U+2515 ┕
+    Orth(H, L, N, N),       // U+2516 ┖
+    Orth(H, H, N, N),       // U+2517 ┗
+    Orth(L, N, N, L),       // U+2518 ┘
+    Orth(L, N, N, H),       // U+2519 ┙
+    Orth(H, N, N, L),       // U+251A ┚
+    Orth(H, N, N, H),       // U+251B ┛
+    Orth(L, L, L, N),       // U+251C ├
+    Orth(L, H, L, N),       // U+251D ┝
+    Orth(H, L, L, N),       // U+251E ┞
+    Orth(L, L, H, N),       // U+251F ┟
+    Orth(H, L, H, N),       // U+2520 ┠
+    Orth(H, H, L, N),       // U+2521 ┡
+    Orth(L, H, H, N),       // U+2522 ┢
+    Orth(H, H, H, N),       // U+2523 ┣
+    Orth(L, N, L, L),       // U+2524 ┤
+    Orth(L, N, L, H),       // U+2525 ┥
+    Orth(H, N, L, L),       // U+2526 ┦
+    Orth(L, N, H, L),       // U+2527 ┧
+    Orth(H, N, H, L),       // U+2528 ┨
+    Orth(H, N, L, H),       // U+2529 ┩
+    Orth(L, N, H, H),       // U+252A ┪
+    Orth(H, N, H, H),       // U+252B ┫
+    Orth(N, L, L, L),       // U+252C ┬
+    Orth(N, L, L, H),       // U+252D ┭
+    Orth(N, H, L, L),       // U+252E ┮
+    Orth(N, H, L, H),       // U+252F ┯
+    Orth(N, L, H, L),       // U+2530 ┰
+    Orth(N, L, H, H),       // U+2531 ┱
+    Orth(N, H, H, L),       // U+2532 ┲
+    Orth(N, H, H, H),       // U+2533 ┳
+    Orth(L, L, N, L),       // U+2534 ┴
+    Orth(L, L, N, H),       // U+2535 ┵
+    Orth(L, H, N, L),       // U+2536 ┶
+    Orth(L, H, N, H),       // U+2537 ┷
+    Orth(H, L, N, L),       // U+2538 ┸
+    Orth(H, L, N, H),       // U+2539 ┹
+    Orth(H, H, N, L),       // U+253A ┺
+    Orth(H, H, N, H),       // U+253B ┻
+    Orth(L, L, L, L),       // U+253C ┼
+    Orth(L, L, L, H),       // U+253D ┽
+    Orth(L, H, L, L),       // U+253E ┾
+    Orth(L, H, L, H),       // U+253F ┿
+    Orth(H, L, L, L),       // U+2540 ╀
+    Orth(L, L, H, L),       // U+2541 ╁
+    Orth(H, L, H, L),       // U+2542 ╂
+    Orth(H, L, L, H),       // U+2543 ╃
+    Orth(H, H, L, L),       // U+2544 ╄
+    Orth(L, L, H, H),       // U+2545 ╅
+    Orth(L, H, H, L),       // U+2546 ╆
+    Orth(H, H, L, H),       // U+2547 ╇
+    Orth(L, H, H, H),       // U+2548 ╈
+    Orth(H, L, H, H),       // U+2549 ╉
+    Orth(H, H, H, L),       // U+254A ╊
+    Orth(H, H, H, H),       // U+254B ╋
+    Dash(false, false, 2),  // U+254C ╌
+    Dash(false, true, 2),   // U+254D ╍
+    Dash(true, false, 2),   // U+254E ╎
+    Dash(true, true, 2),    // U+254F ╏
+    Orth(N, D, N, D),       // U+2550 ═
+    Orth(D, N, D, N),       // U+2551 ║
+    Orth(N, D, L, N),       // U+2552 ╒
+    Orth(N, L, D, N),       // U+2553 ╓
+    Orth(N, D, D, N),       // U+2554 ╔
+    Orth(N, N, L, D),       // U+2555 ╕
+    Orth(N, N, D, L),       // U+2556 ╖
+    Orth(N, N, D, D),       // U+2557 ╗
+    Orth(L, D, N, N),       // U+2558 ╘
+    Orth(D, L, N, N),       // U+2559 ╙
+    Orth(D, D, N, N),       // U+255A ╚
+    Orth(L, N, N, D),       // U+255B ╛
+    Orth(D, N, N, L),       // U+255C ╜
+    Orth(D, N, N, D),       // U+255D ╝
+    Orth(L, D, L, N),       // U+255E ╞
+    Orth(D, L, D, N),       // U+255F ╟
+    Orth(D, D, D, N),       // U+2560 ╠
+    Orth(L, N, L, D),       // U+2561 ╡
+    Orth(D, N, D, L),       // U+2562 ╢
+    Orth(D, N, D, D),       // U+2563 ╣
+    Orth(N, D, L, D),       // U+2564 ╤
+    Orth(N, L, D, L),       // U+2565 ╥
+    Orth(N, D, D, D),       // U+2566 ╦
+    Orth(L, D, N, D),       // U+2567 ╧
+    Orth(D, L, N, L),       // U+2568 ╨
+    Orth(D, D, N, D),       // U+2569 ╩
+    Orth(L, D, L, D),       // U+256A ╪
+    Orth(D, L, D, L),       // U+256B ╫
+    Orth(D, D, D, D),       // U+256C ╬
+    Arc(1, 1),              // U+256D ╭
+    Arc(-1, 1),             // U+256E ╮
+    Arc(-1, -1),            // U+256F ╯
+    Arc(1, -1),             // U+2570 ╰
+    Diag(true, false),      // U+2571 ╱
+    Diag(false, true),      // U+2572 ╲
+    Diag(true, true),       // U+2573 ╳
+    Orth(N, N, N, L),       // U+2574 ╴
+    Orth(L, N, N, N),       // U+2575 ╵
+    Orth(N, L, N, N),       // U+2576 ╶
+    Orth(N, N, L, N),       // U+2577 ╷
+    Orth(N, N, N, H),       // U+2578 ╸
+    Orth(H, N, N, N),       // U+2579 ╹
+    Orth(N, H, N, N),       // U+257A ╺
+    Orth(N, N, H, N),       // U+257B ╻
+    Orth(N, H, N, L),       // U+257C ╼
+    Orth(L, N, H, N),       // U+257D ╽
+    Orth(N, L, N, H),       // U+257E ╾
+    Orth(H, N, L, N),       // U+257F ╿
+];
+
+struct BoxCtx {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    light: i32,
+    heavy: i32,
+    color: u32,
+}
+
+fn double_pair(dim: i32, dt: i32) -> (i32, i32) {
+    if dim <= dt * 2 {
+        return (0, (dim - dt).max(0));
+    }
+    let max_gap = (dim - 2 * dt - 2).max(1);
+    let mut gap = (dt * 2).min(max_gap).max(1);
+    if (gap & 1) != (dim & 1) {
+        if gap > dt + 1 {
+            gap -= 1;
+        } else if gap < max_gap {
+            gap += 1;
+        } else if gap > 1 {
+            gap -= 1;
+        }
+    }
+    let first = (dim - 2 * dt - gap).max(0) / 2;
+    let second = (first + dt + gap).min(dim - dt);
+    (first, second)
+}
+
+impl BoxCtx {
+    fn fill_axis(&self, cv: &mut Canvas, swap: bool, a0: i32, b0: i32, da: i32, db: i32) {
+        if swap {
+            cv.fill(self.x + b0, self.y + a0, db, da, self.color);
+        } else {
+            cv.fill(self.x + a0, self.y + b0, da, db, self.color);
+        }
+    }
+
+    fn single_axis(&self, cv: &mut Canvas, neg: Arm, pos: Arm, c_neg: Arm, c_pos: Arm, swap: bool) {
+        let (len, clen) = if swap { (self.h, self.w) } else { (self.w, self.h) };
+        let thick = |a: Arm| match a {
+            N => 0,
+            L | D => self.light,
+            H => self.heavy,
+        };
+        let (nt, pt) = (thick(neg), thick(pos));
+        if nt == 0 && pt == 0 {
+            return;
+        }
+        let c_max = thick(c_neg).max(thick(c_pos));
+        let b_neg = (clen - nt) / 2;
+        let b_pos = (clen - pt) / 2;
+        if c_max > 0 {
+            if nt > 0 && pt > 0 && nt == pt {
+                self.fill_axis(cv, swap, 0, b_neg, len, nt);
+            } else {
+                let j0 = (len - c_max) / 2;
+                let j1 = j0 + c_max;
+                if nt > 0 {
+                    self.fill_axis(cv, swap, 0, b_neg, j1, nt);
+                }
+                if pt > 0 {
+                    self.fill_axis(cv, swap, j0, b_pos, len - j0, pt);
+                }
+            }
+        } else if nt > 0 && pt > 0 {
+            if nt == pt {
+                self.fill_axis(cv, swap, 0, b_neg, len, nt);
+            } else {
+                let mid = len / 2;
+                self.fill_axis(cv, swap, 0, b_neg, mid, nt);
+                self.fill_axis(cv, swap, mid, b_pos, len - mid, pt);
+            }
+        } else if nt > 0 {
+            self.fill_axis(cv, swap, 0, b_neg, (len + 1) / 2, nt);
+        } else {
+            self.fill_axis(cv, swap, len / 2, b_pos, len - len / 2, pt);
+        }
+    }
+
+    fn double_axis(&self, cv: &mut Canvas, neg: Arm, pos: Arm, c_neg: Arm, c_pos: Arm, swap: bool) {
+        let dt = self.light;
+        let (len, clen) = if swap { (self.h, self.w) } else { (self.w, self.h) };
+        let (c0, c1) = double_pair(clen, dt);
+        let (m0, m1) = double_pair(len, dt);
+        let sc = (clen - dt) / 2;
+        let sm = (len - dt) / 2;
+
+        if neg == D && pos == D {
+            for (c_pos_bar, cross_arm) in [(c0, c_neg), (c1, c_pos)] {
+                if cross_arm != D {
+                    self.fill_axis(cv, swap, 0, c_pos_bar, len, dt);
+                } else {
+                    self.fill_axis(cv, swap, 0, c_pos_bar, m0 + dt, dt);
+                    self.fill_axis(cv, swap, m1, c_pos_bar, len - m1, dt);
+                }
+            }
+        } else if neg == D {
+            for (c_pos_bar, same_side, opp_side) in [(c0, c_neg, c_pos), (c1, c_pos, c_neg)] {
+                let end = if same_side == D {
+                    m0 + dt
+                } else if opp_side == D {
+                    m1 + dt
+                } else {
+                    sm + dt
+                };
+                self.fill_axis(cv, swap, 0, c_pos_bar, end, dt);
+            }
+        } else if pos == D {
+            for (c_pos_bar, same_side, opp_side) in [(c0, c_neg, c_pos), (c1, c_pos, c_neg)] {
+                let start = if same_side == D {
+                    m1
+                } else if opp_side == D {
+                    m0
+                } else {
+                    sm
+                };
+                self.fill_axis(cv, swap, start, c_pos_bar, len - start, dt);
+            }
+        }
+
+        if neg == L && pos == L {
+            self.fill_axis(cv, swap, 0, sc, len, dt);
+        } else if neg == L {
+            let end = if c_neg == D && c_pos == D { m0 + dt } else { m1 + dt };
+            self.fill_axis(cv, swap, 0, sc, end, dt);
+        } else if pos == L {
+            let start = if c_neg == D && c_pos == D { m1 } else { m0 };
+            self.fill_axis(cv, swap, start, sc, len - start, dt);
+        }
+    }
+
+    fn dashes(&self, cv: &mut Canvas, vert: bool, count: i32, thick: i32) {
+        let (len, clen) = if vert { (self.h, self.w) } else { (self.w, self.h) };
+        let b0 = (clen - thick) / 2;
+        for i in 0..count {
+            let s0 = i * len / count;
+            let s1 = (i + 1) * len / count;
+            let seg = s1 - s0;
+            let gap = if seg <= 1 { 0 } else { (seg / 3).max(1) };
+            let g0 = gap / 2;
+            let g1 = gap - g0;
+            let d0 = s0 + g0;
+            let d1 = (s1 - g1).max(d0 + 1).min(s1);
+            self.fill_axis(cv, vert, d0, b0, d1 - d0, thick);
+        }
+    }
+
+    fn aa_cov(&self, cv: &mut Canvas, polys: &[Vec<Pt>]) {
+        if let Some((bx, by, bw, bh, cov)) = aa_coverage(polys, self.w, self.h) {
+            for yy in 0..bh {
+                for xx in 0..bw {
+                    let a = cov[(yy * bw + xx) as usize] as u32;
+                    if a != 0 {
+                        cv.blend(self.x + bx + xx, self.y + by + yy, self.color, a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn arc(&self, cv: &mut Canvas, hd: i32, vd: i32) {
+        let sx = (self.w - self.light) / 2;
+        let sy = (self.h - self.light) / 2;
+        let ht = self.light as f64 * 0.5;
+        let xc = sx as f64 + ht;
+        let yc = sy as f64 + ht;
+        let r = (xc.min(self.w as f64 - xc) - 1.0)
+            .min(yc - 1.0)
+            .min(self.h as f64 - yc - 1.0)
+            .max(0.0);
+        let ro = r + ht;
+        let ri = (r - ht).max(0.0);
+        let ax = xc + hd as f64 * r;
+        let ay = yc + vd as f64 * r;
+        let ex = if hd > 0 { self.w as f64 } else { 0.0 };
+        let ey = if vd > 0 { self.h as f64 } else { 0.0 };
+        let n = ((ro * 1.5).ceil() as usize).clamp(8, 64);
+
+        let mut poly = Vec::with_capacity(2 * n + 6);
+        poly.push((xc - hd as f64 * ht, ey));
+        for i in 0..=n {
+            let t = std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
+            poly.push((ax - hd as f64 * ro * t.cos(), ay - vd as f64 * ro * t.sin()));
+        }
+        poly.push((ex, yc - vd as f64 * ht));
+        poly.push((ex, yc + vd as f64 * ht));
+        for i in (0..=n).rev() {
+            let t = std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
+            poly.push((ax - hd as f64 * ri * t.cos(), ay - vd as f64 * ri * t.sin()));
+        }
+        poly.push((xc + hd as f64 * ht, ey));
+        self.aa_cov(cv, &[poly]);
+    }
+
+    fn diag(&self, cv: &mut Canvas, ur_ll: bool, ul_lr: bool) {
+        let mut polys = Vec::new();
+        if ur_ll {
+            polys.extend(stroke(&[(0.0, self.h as f64), (self.w as f64, 0.0)], false, self.light as f64, 3, 1));
+        }
+        if ul_lr {
+            polys.extend(stroke(&[(0.0, 0.0), (self.w as f64, self.h as f64)], false, self.light as f64, 3, 1));
+        }
+        self.aa_cov(cv, &polys);
+    }
 }
 
 /// Put a frame drawn at the server's scale s into a window buffer of bw x
@@ -529,4 +921,140 @@ pub fn cursor_rgba(w: u32, h: u32, hx: u32, hy: u32, rgba: &[u8], s: u32) -> (Ve
         }
     }
     (small, lw as u16, lh as u16, (hx / s).min(lw - 1) as u16, (hy / s).min(lh - 1) as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_char_covers_entire_block_only() {
+        for cp in 0x2500u32..=0x257F {
+            let ch = char::from_u32(cp).unwrap();
+            let mut buf = vec![0x112233u32; 16 * 33];
+            let mut cv = Canvas::new(16, 33, &mut buf);
+            assert!(cv.box_char(ch, 0, 0, 16, 33, 0xffffff), "missing box char U+{cp:04X}");
+            assert!(buf.iter().any(|&p| p != 0x112233), "U+{cp:04X} drew no pixels");
+        }
+        for ch in [' ', 'A', '\u{24FF}', '\u{2580}', '\u{2588}'] {
+            let mut buf = vec![0x112233u32; 16 * 33];
+            let mut cv = Canvas::new(16, 33, &mut buf);
+            assert!(!cv.box_char(ch, 0, 0, 16, 33, 0xffffff));
+            assert!(buf.iter().all(|&p| p == 0x112233));
+        }
+        // Tiny/degenerate cell sizes must never panic.
+        for (w, h) in [(0, 0), (1, 1), (2, 2), (3, 4), (4, 6)] {
+            let mut buf = vec![0u32; (w.max(1) * h.max(1)) as usize];
+            let mut cv = Canvas::new(w.max(1), h.max(1), &mut buf);
+            for cp in 0x2500u32..=0x257F {
+                assert!(cv.box_char(char::from_u32(cp).unwrap(), 0, 0, w, h, 0xffffff));
+            }
+        }
+    }
+
+    #[test]
+    fn box_char_edges_connect_across_scales() {
+        let bg = 0x16181du32;
+        let fg = 0xd8dde6u32;
+        for (w, h) in [(8, 17), (16, 33), (23, 49), (31, 65)] {
+            // Light box: ┌─┐ / │ │ / └─┘
+            let mut buf = vec![bg; (w * 3 * h * 3) as usize];
+            let mut cv = Canvas::new(w * 3, h * 3, &mut buf);
+            let grid = [['┌', '─', '┐'], ['│', ' ', '│'], ['└', '─', '┘']];
+            for (r, row) in grid.iter().enumerate() {
+                for (c, &ch) in row.iter().enumerate() {
+                    cv.box_char(ch, c as i32 * w, r as i32 * h, w, h, fg);
+                }
+            }
+            // Find unbroken vertical line on left border (within cell col 0) spanning top bar to bottom bar
+            let left_bar_xs: Vec<i32> = (0..w).filter(|&x| buf[(h * w * 3 + x) as usize] == fg).collect();
+            assert!(!left_bar_xs.is_empty(), "no vertical bar pixels at {w}x{h}");
+            let top_bar_ys: Vec<i32> = (0..h).filter(|&y| buf[(y * w * 3 + w + w / 2) as usize] == fg).collect();
+            let bot_bar_ys: Vec<i32> = (2 * h..3 * h).filter(|&y| buf[(y * w * 3 + w + w / 2) as usize] == fg).collect();
+            assert!(!top_bar_ys.is_empty() && !bot_bar_ys.is_empty());
+            for &x in &left_bar_xs {
+                for y in top_bar_ys[0]..=*bot_bar_ys.last().unwrap() {
+                    assert_eq!(buf[(y * w * 3 + x) as usize], fg, "gap at ({x}, {y}) for {w}x{h}");
+                }
+            }
+            // Unbroken horizontal line across top border from left_bar_xs[0] to right border
+            let right_bar_xs: Vec<i32> = (2 * w..3 * w).filter(|&x| buf[(h * w * 3 + x) as usize] == fg).collect();
+            assert!(!right_bar_xs.is_empty());
+            for &y in &top_bar_ys {
+                for x in left_bar_xs[0]..=*right_bar_xs.last().unwrap() {
+                    assert_eq!(buf[(y * w * 3 + x) as usize], fg, "h-gap at ({x}, {y}) for {w}x{h}");
+                }
+            }
+
+            // Rounded corners match ─ and │ seamlessly at cell boundaries
+            let mut rbuf = vec![bg; (w * 3 * h * 2) as usize];
+            let mut rcv = Canvas::new(w * 3, h * 2, &mut rbuf);
+            rcv.box_char('╭', 0, 0, w, h, fg);
+            rcv.box_char('─', w, 0, w, h, fg);
+            rcv.box_char('╮', 2 * w, 0, w, h, fg);
+            rcv.box_char('│', 0, h, w, h, fg);
+            rcv.box_char('│', 2 * w, h, w, h, fg);
+            for y in 0..h {
+                assert_eq!(
+                    rbuf[(y * w * 3 + (w - 1)) as usize],
+                    rbuf[(y * w * 3 + w) as usize],
+                    "╭/─ seam mismatch at y={y} for {w}x{h}"
+                );
+                assert_eq!(
+                    rbuf[(y * w * 3 + (2 * w - 1)) as usize],
+                    rbuf[(y * w * 3 + 2 * w) as usize],
+                    "─/╮ seam mismatch at y={y} for {w}x{h}"
+                );
+            }
+            for x in 0..w {
+                assert_eq!(
+                    rbuf[((h - 1) * w * 3 + x) as usize],
+                    rbuf[(h * w * 3 + x) as usize],
+                    "╭/│ seam mismatch at x={x} for {w}x{h}"
+                );
+                assert_eq!(
+                    rbuf[((h - 1) * w * 3 + 2 * w + x) as usize],
+                    rbuf[(h * w * 3 + 2 * w + x) as usize],
+                    "╮/│ seam mismatch at x={x} for {w}x{h}"
+                );
+            }
+
+            // Double box: ╔═╗ / ║ ║ / ╚═╝ has two distinct parallel unbroken lines
+            let mut dbuf = vec![bg; (w * 3 * h * 3) as usize];
+            let mut dcv = Canvas::new(w * 3, h * 3, &mut dbuf);
+            let dgrid = [['╔', '═', '╗'], ['║', ' ', '║'], ['╚', '═', '╝']];
+            for (r, row) in dgrid.iter().enumerate() {
+                for (c, &ch) in row.iter().enumerate() {
+                    dcv.box_char(ch, c as i32 * w, r as i32 * h, w, h, fg);
+                }
+            }
+            let d_xs: Vec<i32> = (0..w).filter(|&x| dbuf[(h * w * 3 + x) as usize] == fg).collect();
+            let d_gap_x = (d_xs[0]..*d_xs.last().unwrap()).any(|x| dbuf[(h * w * 3 + x) as usize] == bg);
+            assert!(d_gap_x, "double vertical lacks inner gap at {w}x{h}");
+            for &x in &d_xs {
+                // Verify inner & outer vertical bars connect across row boundaries 0->1 and 1->2
+                assert_eq!(dbuf[((h - 1) * w * 3 + x) as usize], fg);
+                assert_eq!(dbuf[(h * w * 3 + x) as usize], fg);
+                assert_eq!(dbuf[((2 * h - 1) * w * 3 + x) as usize], fg);
+                assert_eq!(dbuf[(2 * h * w * 3 + x) as usize], fg);
+            }
+
+            // Mixed light/heavy and single/double junctions connect cleanly at cell edges
+            let mut mbuf = vec![bg; (w * 3 * h * 3) as usize];
+            let mut mcv = Canvas::new(w * 3, h * 3, &mut mbuf);
+            let mgrid = [['┍', '━', '┑'], ['│', ' ', '│'], ['┕', '━', '┙']];
+            for (r, row) in mgrid.iter().enumerate() {
+                for (c, &ch) in row.iter().enumerate() {
+                    mcv.box_char(ch, c as i32 * w, r as i32 * h, w, h, fg);
+                }
+            }
+            for x in 0..w {
+                assert_eq!(mbuf[((h - 1) * w * 3 + x) as usize], mbuf[(h * w * 3 + x) as usize]);
+                assert_eq!(mbuf[((2 * h - 1) * w * 3 + x) as usize], mbuf[(2 * h * w * 3 + x) as usize]);
+            }
+            for y in 0..h {
+                assert_eq!(mbuf[(y * w * 3 + (w - 1)) as usize], mbuf[(y * w * 3 + w) as usize]);
+            }
+        }
+    }
 }
