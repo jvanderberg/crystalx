@@ -21,8 +21,8 @@ pub const TERM_SURFACE: u32 = 0;
 const PAD: f64 = 6.0;
 const FONT_PT: f32 = 13.0;
 const TERM_ID: u32 = 1;
-const MIN_W: f64 = 320.0;
-const MIN_H: f64 = 200.0;
+const MIN_W: f64 = 240.0;
+const MIN_H: f64 = 120.0;
 const MAX_DIM: f64 = 8192.0;
 const MAX_WHEEL_DELTA: f64 = 4000.0;
 
@@ -858,13 +858,13 @@ impl WebApp {
             self.term_ptr = (x, y);
             let (col, row) = self.term_cell(x, y);
             if let Some(term) = self.term.as_mut() {
-                if term.mouse_tracking() {
+                if term.is_selecting() {
+                    term.update_selection(col, row);
+                    self.term_fb.dirty = true;
+                } else if term.mouse_tracking() {
                     if let Some(b) = term.encode_mouse_move(col, row, self.mods) {
                         web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
                     }
-                } else if self.term_pressed {
-                    term.update_selection(col, row);
-                    self.term_fb.dirty = true;
                 }
             }
             self.update_term_cursor();
@@ -937,16 +937,16 @@ impl WebApp {
                 self.term_pressed = false;
                 if was {
                     if let Some(term) = self.term.as_mut() {
-                        if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
-                            if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
-                                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
-                            }
-                        } else if btn == 0 {
+                        if term.is_selecting() && btn == 0 {
                             term.end_selection();
                             if let Some(sel) = term.selected_text() {
                                 web_host::set_clipboard(&sel);
                             }
                             self.term_fb.dirty = true;
+                        } else if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+                            if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
+                                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
+                            }
                         }
                     }
                 }
@@ -1060,7 +1060,7 @@ impl WebApp {
         if sid == TERM_SURFACE {
             if pressed
                 && ((mods & MOD_CTRL) != 0 && (mods & MOD_SHIFT) != 0 || (mods & MOD_META) != 0)
-                && key.eq_ignore_ascii_case("c")
+                && (key.eq_ignore_ascii_case("c") || code == "KeyC")
             {
                 if let Some(term) = self.term.as_ref() {
                     if let Some(sel) = term.selected_text() {
@@ -1091,14 +1091,59 @@ impl WebApp {
         if self.focused_x != Some(key_top) {
             self.set_x_focus(Some(key_top));
         }
-        if let Some(kc) = keymap::from_dom_code(code) {
+        let mapped = keymap::from_dom_code(code)
+            .map(|kc| (kc, false))
+            .or_else(|| keymap::from_dom_key(key));
+        if let Some((kc, needs_shift)) = mapped {
+            let synth_shift = needs_shift && (mods & MOD_SHIFT) == 0;
+            if synth_shift {
+                self.srv.input_mods(mod_bits(mods | MOD_SHIFT));
+            }
             if pressed && repeat {
                 self.srv.input_key_repeat(kc);
             } else {
                 self.srv.input_key(kc, pressed);
             }
+            if synth_shift {
+                self.srv.input_mods(mod_bits(mods));
+            }
             self.sync();
         }
+    }
+
+    /// Multi-click selection in the terminal (`mode`: 2 = word, 3 = line).
+    pub fn on_select_click(&mut self, sid: u32, mode: u8, mods: u8) {
+        if sid != TERM_SURFACE {
+            return;
+        }
+        let (col, row) = self.term_cell(self.term_ptr.0, self.term_ptr.1);
+        if let Some(term) = self.term.as_mut() {
+            if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+                return;
+            }
+            match mode {
+                2 => term.select_word(col, row),
+                3 => term.select_line(row),
+                _ => return,
+            }
+            self.term_pressed = false;
+            if let Some(sel) = term.selected_text() {
+                web_host::set_clipboard(&sel);
+            }
+            self.term_fb.dirty = true;
+        }
+    }
+
+    /// Push the current terminal selection to the host clipboard, if any.
+    pub fn copy_selection(&self, sid: u32) -> bool {
+        if sid != TERM_SURFACE {
+            return false;
+        }
+        if let Some(sel) = self.term.as_ref().and_then(|t| t.selected_text()) {
+            web_host::set_clipboard(&sel);
+            return true;
+        }
+        false
     }
 
     pub fn on_paste(&mut self, sid: u32, text: &str) {
@@ -1485,5 +1530,40 @@ mod tests {
         // WS close tears down terminal and X11 state cleanly.
         app.on_ws_closed();
         assert!(app.term.is_none());
+    }
+
+    #[test]
+    fn shift_drag_selects_with_mouse_tracking_and_mobile_keys_work() {
+        let mut app = WebApp::new(360.0, 180.0, 2);
+        let mut hello = vec![S_HELLO];
+        hello.extend_from_slice(&[0x22u8; 16]);
+        hello.extend_from_slice(b"phone");
+        app.on_ws_msg(&hello);
+        // Enable SGR mouse tracking and print text
+        app.on_ws_msg(&msg_u32_bytes(S_TERM_OUTPUT, TERM_ID, b"\x1b[?1000;1006hhello world"));
+        assert!(app.term.as_ref().unwrap().mouse_tracking());
+
+        // Shift+Drag must select text even while mouse tracking is active,
+        // and releasing Shift before mouse-up must still finish the selection.
+        let cw = app.cell.w as f64 / app.scale as f64;
+        let ch = app.cell.h as f64 / app.scale as f64;
+        app.on_mouse_move(TERM_SURFACE, PAD + 0.5 * cw, PAD + 0.5 * ch);
+        app.on_mouse_button(TERM_SURFACE, 0, true, MOD_SHIFT);
+        app.on_mouse_move(TERM_SURFACE, PAD + 4.5 * cw, PAD + 0.5 * ch);
+        app.on_mouse_button(TERM_SURFACE, 0, false, 0);
+        assert_eq!(app.term.as_ref().unwrap().selected_text().as_deref(), Some("hello"));
+        assert!(app.copy_selection(TERM_SURFACE));
+
+        // Double-click word selection with Shift during mouse tracking
+        app.on_mouse_move(TERM_SURFACE, PAD + 7.5 * cw, PAD + 0.5 * ch);
+        app.on_select_click(TERM_SURFACE, 2, MOD_SHIFT);
+        assert_eq!(app.term.as_ref().unwrap().selected_text().as_deref(), Some("world"));
+
+        // Mobile virtual keyboard fallback mapping (empty DOM code)
+        assert_eq!(keymap::from_dom_key("a"), Some((38, false)));
+        assert_eq!(keymap::from_dom_key("A"), Some((38, true)));
+        assert_eq!(keymap::from_dom_key("!"), Some((10, true)));
+        assert_eq!(keymap::from_dom_key("Enter"), Some((36, false)));
+        assert_eq!(keymap::from_dom_key("Backspace"), Some((22, false)));
     }
 }

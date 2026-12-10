@@ -81,6 +81,16 @@ pub extern "C" fn wasm_surface_mouse_button(sid: u32, btn: u8, pressed: u8, mods
 }
 
 #[no_mangle]
+pub extern "C" fn wasm_surface_select(sid: u32, mode: u8, mods: u8) {
+    with_app(|a| a.on_select_click(sid, mode, mods));
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_surface_copy(sid: u32) -> u32 {
+    with_app(|a| if a.copy_selection(sid) { 1 } else { 0 }).unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "C" fn wasm_surface_wheel(sid: u32, dx: f64, dy: f64, mods: u8) {
     with_app(|a| a.on_wheel(sid, dx, dy, mods));
 }

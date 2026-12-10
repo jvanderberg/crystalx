@@ -21,6 +21,9 @@ const inlinePopoutBtn = document.getElementById("inline-popout");
 const inlineCloseBtn = document.getElementById("inline-close");
 
 const TERM_SURFACE = 0;
+const MIN_W = 240;
+const MIN_H = 120;
+const IME_SENTINEL = " ";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -69,6 +72,9 @@ const surfaceCursors = new Map();
 // is mutably borrowed.
 const hostQueue = [];
 let drainingHost = false;
+let lastClipboardText = "";
+const winControllers = new WeakMap();
+let mainCtrl = null;
 
 function setStatus(msg, showReconnect = false, btnLabel = "Reconnect") {
   if (!msg) {
@@ -330,13 +336,13 @@ function shouldPassToBrowser(e, sid) {
   // Let browser handle paste so the native paste event fires cleanly (keep
   // Ctrl+Shift+V native to X11 apps such as xterm, where Ctrl+Shift+V is a
   // keybinding; Cmd+V works on both).
-  if (e.metaKey && k === "v") return true;
-  if (sid === TERM_SURFACE && e.ctrlKey && e.shiftKey && k === "v") return true;
+  if (e.metaKey && (k === "v" || e.code === "KeyV")) return true;
+  if (sid === TERM_SURFACE && e.ctrlKey && e.shiftKey && (k === "v" || e.code === "KeyV")) return true;
   // On macOS, let Cmd+* shortcuts (Cmd+T, Cmd+W, Cmd+1..9, Cmd+R, Cmd+L,
-  // Cmd+Q, Cmd+Option+I, etc.) control real browser tabs/windows; only keep
-  // Cmd+C in the terminal so selection copy works.
+  // Cmd+Q, Cmd+Option+I, etc.) control real browser tabs/windows; keep Cmd+C
+  // handled here so terminal & X11 selection copy works even on plain HTTP.
   if (e.metaKey) {
-    if (sid === TERM_SURFACE && k === "c") return false;
+    if (k === "c" || e.code === "KeyC") return false;
     return true;
   }
   // Browser reload, DevTools, and Ctrl+Tab / Ctrl+PageUp/Down tab switching.
@@ -344,6 +350,19 @@ function shouldPassToBrowser(e, sid) {
   if (e.ctrlKey && (k === "tab" || k === "pageup" || k === "pagedown")) return true;
   if (e.ctrlKey && e.shiftKey && (k === "i" || k === "t" || k === "w")) return true;
   return false;
+}
+
+function isImeEvent(e) {
+  return Boolean(
+    e.isComposing ||
+    e.key === "Process" ||
+    e.key === "Unidentified" ||
+    e.keyCode === 229
+  );
+}
+
+function isOverlayInput(target) {
+  return Boolean(target && target.id === "paste-input");
 }
 
 function sendWasmKey(sid, code, key, pressed, repeat, mods) {
@@ -375,38 +394,603 @@ function sendWasmKey(sid, code, key, pressed, repeat, mods) {
   }
 }
 
-function bindSurfaceEvents(win, cvs, getSid) {
+function bindSurfaceController(win, cvs, io) {
+  const doc = win.document;
+  const ime = doc.getElementById("ime");
+  const touchBar = doc.getElementById("touch-bar");
+  const kbdFab = doc.getElementById("kbd-fab");
+  const hudEl = doc.getElementById("hud");
+  const copyToast = doc.getElementById("copy-toast");
+  const copyToastText = doc.getElementById("copy-toast-text");
+  const copyToastBtn = doc.getElementById("copy-toast-btn");
+  const pasteBox = doc.getElementById("paste-box");
+  const pasteInput = doc.getElementById("paste-input");
+  const pasteSend = doc.getElementById("paste-send");
+  const pasteClose = doc.getElementById("paste-close");
+
   const suppressedCodes = new Set();
+  const touchPts = new Map();
+  let touchTap = null;
+  let lastScrollCenter = null;
+  let lastClick = { time: 0, x: 0, y: 0, count: 0 };
+  let multiClickHandled = false;
+  let lastTouchWasDrag = false;
+
+  let touchMode = Boolean(
+    (win.matchMedia && win.matchMedia("(pointer: coarse)").matches) ||
+    (win.navigator && win.navigator.maxTouchPoints > 0 && win.matchMedia && !win.matchMedia("(pointer: fine)").matches)
+  );
+  let imeFocused = false;
+  let composing = false;
+  let lastComp = "";
+  let stickyCtrl = false;
+  let stickyAlt = false;
+  let pendingCopyText = null;
+  let copyingInternally = false;
+  let inNativeCopyEvent = false;
+  let toastTimer = null;
+
+  function resetIme() {
+    if (!ime) return;
+    ime.value = IME_SENTINEL;
+    try {
+      ime.setSelectionRange(IME_SENTINEL.length, IME_SENTINEL.length);
+    } catch (_) {}
+  }
+
+  function updateStickyButtons() {
+    if (!touchBar) return;
+    const ctrlBtn = touchBar.querySelector('[data-mod="ctrl"]');
+    const altBtn = touchBar.querySelector('[data-mod="alt"]');
+    if (ctrlBtn) ctrlBtn.classList.toggle("active", stickyCtrl);
+    if (altBtn) altBtn.classList.toggle("active", stickyAlt);
+  }
+
+  function consumeStickyMods(keyName) {
+    if (keyName === "Shift" || keyName === "Control" || keyName === "Alt" || keyName === "Meta") {
+      return 0;
+    }
+    const m = (stickyCtrl ? 2 : 0) | (stickyAlt ? 4 : 0);
+    if (m) {
+      stickyCtrl = false;
+      stickyAlt = false;
+      updateStickyButtons();
+    }
+    return m;
+  }
+
+  function updateTouchChrome() {
+    const showBar = touchMode && imeFocused;
+    if (touchBar) touchBar.classList.toggle("hidden", !showBar);
+    if (kbdFab) kbdFab.classList.toggle("visible", touchMode && !showBar);
+  }
+
+  function getViewport() {
+    const vv = win.visualViewport;
+    const vw = vv ? vv.width : win.innerWidth;
+    const vh = vv ? vv.height : win.innerHeight;
+    const top = vv ? vv.offsetTop : 0;
+    const left = vv ? vv.offsetLeft : 0;
+    const barH = touchBar && !touchBar.classList.contains("hidden") ? touchBar.offsetHeight || 42 : 0;
+    const w = Math.max(MIN_W, Math.floor(vw || win.innerWidth || 800));
+    const h = Math.max(MIN_H, Math.floor((vh || win.innerHeight || 600) - barH));
+    return { w, h, top, left, barH, vh: Math.floor(vh || win.innerHeight || 600) };
+  }
+
+  let lastVp = { w: 0, h: 0 };
+  function syncViewport(force = false) {
+    updateTouchChrome();
+    const vp = getViewport();
+    cvs.style.left = `${vp.left}px`;
+    cvs.style.top = `${vp.top}px`;
+    cvs.style.width = `${vp.w}px`;
+    cvs.style.height = `${vp.h}px`;
+    if (touchBar && !touchBar.classList.contains("hidden")) {
+      touchBar.style.left = `${vp.left}px`;
+      touchBar.style.top = `${vp.top + vp.h}px`;
+      touchBar.style.bottom = "auto";
+      touchBar.style.width = `${vp.w}px`;
+    }
+    if (hudEl) {
+      const bottomGap = Math.max(0, Math.round(win.innerHeight - (vp.top + vp.h)));
+      hudEl.style.bottom = `${bottomGap + 12}px`;
+    }
+    if (force || vp.w !== lastVp.w || vp.h !== lastVp.h) {
+      lastVp = { w: vp.w, h: vp.h };
+      if (io.active()) {
+        io.resize(vp.w, vp.h);
+      }
+    }
+    return vp;
+  }
+
+  function setTouchMode(on) {
+    if (touchMode === on) return;
+    touchMode = on;
+    syncViewport(false);
+  }
+
+  function focusInput() {
+    if (ime) {
+      if (!composing) resetIme();
+      if (doc.activeElement !== ime) {
+        try {
+          ime.focus({ preventScroll: true });
+        } catch (_) {
+          try { ime.focus(); } catch (_) {}
+        }
+      }
+    } else {
+      try { cvs.focus({ preventScroll: true }); } catch (_) { cvs.focus(); }
+    }
+  }
+
+  function showCopyToast(msg, showBtn) {
+    if (!copyToast || !copyToastText || !copyToastBtn) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    copyToastText.textContent = msg;
+    copyToastBtn.style.display = showBtn ? "inline-block" : "none";
+    copyToast.classList.remove("hidden");
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      copyToast.classList.add("hidden");
+    }, showBtn ? 6000 : 1200);
+  }
+
+  function copyViaExecCommand(text) {
+    if (!doc || !doc.body || typeof doc.execCommand !== "function") return false;
+    let ok = false;
+    pendingCopyText = text;
+    copyingInternally = true;
+    try {
+      if (ime && doc.activeElement === ime) {
+        const prevVal = ime.value;
+        const prevStart = ime.selectionStart;
+        const prevEnd = ime.selectionEnd;
+        ime.value = text;
+        ime.select();
+        try { ime.setSelectionRange(0, text.length); } catch (_) {}
+        ok = !!doc.execCommand("copy");
+        ime.value = prevVal;
+        try { ime.setSelectionRange(prevStart, prevEnd); } catch (_) {}
+      } else {
+        const prev = doc.activeElement;
+        const ta = doc.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.cssText =
+          "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;" +
+          "font-size:16px;user-select:text;-webkit-user-select:text;pointer-events:none;";
+        doc.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        try { ta.setSelectionRange(0, text.length); } catch (_) {}
+        ok = !!doc.execCommand("copy");
+        doc.body.removeChild(ta);
+        if (prev && prev !== doc.body && typeof prev.focus === "function") {
+          try { prev.focus({ preventScroll: true }); } catch (_) {}
+        }
+      }
+    } catch (_) {
+      ok = false;
+    } finally {
+      pendingCopyText = null;
+      copyingInternally = false;
+    }
+    return ok;
+  }
+
+  function writeClipboard(text) {
+    if (!text) return false;
+    lastClipboardText = text;
+    if (inNativeCopyEvent) {
+      return true;
+    }
+    if (copyViaExecCommand(text)) {
+      showCopyToast("Copied", false);
+      return true;
+    }
+    const clip = win.navigator && win.navigator.clipboard;
+    if (clip && typeof clip.writeText === "function") {
+      clip.writeText(text).then(
+        () => showCopyToast("Copied", false),
+        () => showCopyToast("Selection ready", true)
+      );
+      return true;
+    }
+    showCopyToast("Selection ready", true);
+    return false;
+  }
+
+  function triggerCopy() {
+    if (io.active() && io.requestCopy && io.requestCopy()) {
+      return true;
+    }
+    if (lastClipboardText) {
+      return writeClipboard(lastClipboardText);
+    }
+    return false;
+  }
+
+  function sendSyntheticKey(code, key, extraMods = 0) {
+    if (!io.active()) return;
+    const mods = extraMods | consumeStickyMods(key);
+    io.key(code, key, true, false, mods);
+    io.key(code, key, false, false, mods);
+  }
+
+  function sendText(text) {
+    if (!io.active() || !text) return;
+    for (const ch of text) {
+      if (ch === "\n" || ch === "\r") {
+        sendSyntheticKey("Enter", "Enter");
+      } else {
+        sendSyntheticKey("", ch);
+      }
+    }
+  }
+
+  function flushCompositionDiff(cur) {
+    const a = Array.from(lastComp);
+    const b = Array.from(cur);
+    let p = 0;
+    while (p < a.length && p < b.length && a[p] === b[p]) p++;
+    for (let i = p; i < a.length; i++) {
+      sendSyntheticKey("Backspace", "Backspace");
+    }
+    if (p < b.length) {
+      sendText(b.slice(p).join(""));
+    }
+    lastComp = cur;
+  }
+
+  if (ime) {
+    resetIme();
+    ime.addEventListener("focus", () => {
+      if (copyingInternally) return;
+      imeFocused = true;
+      resetIme();
+      syncViewport(false);
+    });
+    ime.addEventListener("blur", () => {
+      if (copyingInternally) return;
+      imeFocused = false;
+      composing = false;
+      lastComp = "";
+      syncViewport(false);
+    });
+    ime.addEventListener("compositionstart", () => {
+      composing = true;
+      lastComp = "";
+    });
+    ime.addEventListener("compositionupdate", (e) => {
+      if (touchMode) {
+        flushCompositionDiff(e.data || "");
+      }
+    });
+    ime.addEventListener("compositionend", (e) => {
+      composing = false;
+      const cur = e.data || "";
+      if (touchMode) {
+        flushCompositionDiff(cur);
+      } else if (cur) {
+        sendText(cur);
+      }
+      lastComp = "";
+      resetIme();
+    });
+    ime.addEventListener("input", (e) => {
+      if (copyingInternally || composing || e.isComposing) return;
+      const type = e.inputType || "";
+      if (type === "insertFromPaste") {
+        resetIme();
+        return;
+      }
+      if (type === "deleteContentBackward") {
+        sendSyntheticKey("Backspace", "Backspace");
+        resetIme();
+        return;
+      }
+      if (type === "insertLineBreak" || type === "insertParagraph") {
+        sendSyntheticKey("Enter", "Enter");
+        resetIme();
+        return;
+      }
+      const val = ime.value;
+      if (val.length === 0) {
+        sendSyntheticKey("Backspace", "Backspace");
+      } else {
+        const text = val.startsWith(IME_SENTINEL) ? val.slice(IME_SENTINEL.length) : val;
+        if (text.length > 0) {
+          sendText(text);
+        }
+      }
+      resetIme();
+    });
+  }
+
+  function closePasteBox() {
+    if (!pasteBox) return;
+    pasteBox.classList.add("hidden");
+    if (pasteInput) pasteInput.value = "";
+  }
+
+  function openPasteBox() {
+    if (!pasteBox || !pasteInput) return;
+    pasteBox.classList.remove("hidden");
+    pasteInput.value = "";
+    pasteInput.focus({ preventScroll: true });
+  }
+
+  function submitPasteBox() {
+    if (!pasteInput) return;
+    const text = pasteInput.value;
+    closePasteBox();
+    if (text && io.active()) {
+      io.paste(text);
+    }
+    focusInput();
+  }
+
+  if (pasteSend) pasteSend.addEventListener("click", submitPasteBox);
+  if (pasteClose) {
+    pasteClose.addEventListener("click", () => {
+      closePasteBox();
+      focusInput();
+    });
+  }
+  if (pasteInput) {
+    pasteInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitPasteBox();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closePasteBox();
+        focusInput();
+      }
+    });
+  }
+
+  if (copyToastBtn) {
+    copyToastBtn.addEventListener("mousedown", (e) => e.preventDefault());
+    copyToastBtn.addEventListener("click", () => {
+      if (lastClipboardText) writeClipboard(lastClipboardText);
+    });
+  }
+
+  if (kbdFab) {
+    kbdFab.addEventListener("click", () => {
+      setTouchMode(true);
+      focusInput();
+    });
+  }
+
+  if (touchBar) {
+    touchBar.addEventListener("mousedown", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("button") : null;
+      if (btn && btn.dataset.act !== "kbd" && btn.dataset.act !== "paste") {
+        e.preventDefault();
+      }
+    });
+    touchBar.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("button") : null;
+      if (!btn) return;
+      if (btn.dataset.key) {
+        if (composing) {
+          composing = false;
+          lastComp = "";
+          resetIme();
+        }
+        sendSyntheticKey(btn.dataset.key, btn.dataset.key);
+        if (imeFocused) focusInput();
+        return;
+      }
+      if (btn.dataset.mod === "ctrl") {
+        stickyCtrl = !stickyCtrl;
+        updateStickyButtons();
+        if (imeFocused) focusInput();
+        return;
+      }
+      if (btn.dataset.mod === "alt") {
+        stickyAlt = !stickyAlt;
+        updateStickyButtons();
+        if (imeFocused) focusInput();
+        return;
+      }
+      if (btn.dataset.act === "copy") {
+        triggerCopy();
+        if (imeFocused) focusInput();
+        return;
+      }
+      if (btn.dataset.act === "paste") {
+        const clip = win.navigator && win.navigator.clipboard;
+        if (clip && typeof clip.readText === "function") {
+          clip.readText().then(
+            (t) => {
+              if (t && io.active()) io.paste(t);
+              if (imeFocused) focusInput();
+            },
+            () => openPasteBox()
+          );
+        } else {
+          openPasteBox();
+        }
+        return;
+      }
+      if (btn.dataset.act === "kbd") {
+        if (ime && imeFocused) {
+          ime.blur();
+        } else {
+          focusInput();
+        }
+      }
+    });
+  }
+
+  function scrollCenter() {
+    let sx = 0, sy = 0, n = 0;
+    for (const p of touchPts.values()) {
+      sx += p.x;
+      sy += p.y;
+      n++;
+    }
+    return n > 0 ? { x: sx / n, y: sy / n } : null;
+  }
 
   cvs.addEventListener("pointermove", (e) => {
-    if (!wasm) return;
+    if (!io.active()) return;
     const r = cvs.getBoundingClientRect();
-    wasm.wasm_surface_mouse_move(getSid(), e.clientX - r.left, e.clientY - r.top);
-    drainHostEvents();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    if (e.pointerType === "touch") {
+      if (touchPts.has(e.pointerId)) {
+        touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (touchPts.size >= 2) {
+        const c = scrollCenter();
+        if (c && lastScrollCenter) {
+          const dx = lastScrollCenter.x - c.x;
+          const dy = lastScrollCenter.y - c.y;
+          if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+            io.wheel(dx, dy, 0);
+            lastScrollCenter = c;
+          }
+        } else {
+          lastScrollCenter = c;
+        }
+        return;
+      }
+      if (touchTap && touchTap.id === e.pointerId) {
+        if (!touchTap.moved && Math.hypot(e.clientX - touchTap.x0, e.clientY - touchTap.y0) >= 10) {
+          touchTap.moved = true;
+          touchTap.startedDrag = true;
+          lastTouchWasDrag = true;
+          io.mouseMove(touchTap.x0 - r.left, touchTap.y0 - r.top);
+          io.mouseButton(0, true, modsFromEvent(e));
+        }
+        if (touchTap.moved) {
+          io.mouseMove(x, y);
+        }
+      }
+      return;
+    }
+    io.mouseMove(x, y);
   });
 
   cvs.addEventListener("pointerdown", (e) => {
-    if (!wasm) return;
-    cvs.focus();
-    try { cvs.setPointerCapture(e.pointerId); } catch (_) {}
+    if (!io.active()) return;
     const r = cvs.getBoundingClientRect();
-    const sid = getSid();
-    focusedSid = sid;
-    wasm.wasm_surface_mouse_move(sid, e.clientX - r.left, e.clientY - r.top);
-    wasm.wasm_surface_mouse_button(sid, e.button, 1, modsFromEvent(e));
-    drainHostEvents();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    if (e.pointerType === "touch") {
+      setTouchMode(true);
+      touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touchPts.size === 1) {
+        lastTouchWasDrag = false;
+        touchTap = { id: e.pointerId, x0: e.clientX, y0: e.clientY, moved: false, startedDrag: false };
+        lastScrollCenter = null;
+      } else {
+        if (touchTap && touchTap.startedDrag) {
+          io.mouseButton(0, false, 0);
+        }
+        touchTap = null;
+        lastTouchWasDrag = true;
+        lastScrollCenter = scrollCenter();
+      }
+      return;
+    }
+
+    focusInput();
+    try { cvs.setPointerCapture(e.pointerId); } catch (_) {}
+    const mods = modsFromEvent(e);
+    if (e.button === 0 && io.getSid() === TERM_SURFACE && io.selectClick) {
+      const now = performance.now();
+      if (now - lastClick.time < 400 && Math.hypot(x - lastClick.x, y - lastClick.y) < 8) {
+        lastClick.count = (lastClick.count % 3) + 1;
+      } else {
+        lastClick.count = 1;
+      }
+      lastClick.time = now;
+      lastClick.x = x;
+      lastClick.y = y;
+      if (lastClick.count === 2 || lastClick.count === 3) {
+        multiClickHandled = true;
+        io.mouseMove(x, y);
+        io.selectClick(lastClick.count, mods);
+        e.preventDefault();
+        return;
+      }
+    } else {
+      lastClick.count = 0;
+    }
+    multiClickHandled = false;
+    io.mouseMove(x, y);
+    io.mouseButton(e.button, true, mods);
     e.preventDefault();
   });
 
+  function endTouchPointer(e, canceled) {
+    touchPts.delete(e.pointerId);
+    if (touchPts.size < 2) {
+      lastScrollCenter = null;
+    }
+    if (touchTap && touchTap.id === e.pointerId) {
+      const tap = touchTap;
+      touchTap = null;
+      const r = cvs.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      if (tap.startedDrag) {
+        io.mouseMove(x, y);
+        io.mouseButton(0, false, modsFromEvent(e));
+      } else if (!canceled && !tap.moved) {
+        focusInput();
+        io.mouseMove(x, y);
+        io.mouseButton(0, true, modsFromEvent(e));
+        io.mouseButton(0, false, modsFromEvent(e));
+      }
+    }
+  }
+
   cvs.addEventListener("pointerup", (e) => {
-    if (!wasm) return;
+    if (!io.active()) return;
+    if (e.pointerType === "touch") {
+      endTouchPointer(e, false);
+      return;
+    }
     try { cvs.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (multiClickHandled) {
+      multiClickHandled = false;
+      e.preventDefault();
+      return;
+    }
     const r = cvs.getBoundingClientRect();
-    const sid = getSid();
-    wasm.wasm_surface_mouse_move(sid, e.clientX - r.left, e.clientY - r.top);
-    wasm.wasm_surface_mouse_button(sid, e.button, 0, modsFromEvent(e));
-    drainHostEvents();
+    io.mouseMove(e.clientX - r.left, e.clientY - r.top);
+    io.mouseButton(e.button, false, modsFromEvent(e));
     e.preventDefault();
+  });
+
+  cvs.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") {
+      endTouchPointer(e, true);
+    }
+  });
+
+  // iOS Safari reliably opens the virtual keyboard when focus() is called in touchend/click.
+  cvs.addEventListener("touchend", (e) => {
+    if (e.touches.length === 0 && !lastTouchWasDrag) {
+      focusInput();
+    }
+  });
+
+  cvs.addEventListener("click", () => {
+    if (touchMode && !lastTouchWasDrag) {
+      focusInput();
+    }
   });
 
   cvs.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -414,7 +998,7 @@ function bindSurfaceEvents(win, cvs, getSid) {
   cvs.addEventListener(
     "wheel",
     (e) => {
-      if (!wasm) return;
+      if (!io.active()) return;
       e.preventDefault();
       let dx = e.deltaX;
       let dy = e.deltaY;
@@ -425,17 +1009,26 @@ function bindSurfaceEvents(win, cvs, getSid) {
         dx *= win.innerWidth;
         dy *= win.innerHeight;
       }
-      wasm.wasm_surface_wheel(getSid(), dx, dy, modsFromEvent(e));
-      drainHostEvents();
+      io.wheel(dx, dy, modsFromEvent(e));
     },
     { passive: false }
   );
 
   function sendKey(e, pressed) {
-    if (!wasm) return;
-    const sid = getSid();
+    if (!io.active() || isOverlayInput(e.target)) return;
+    if (isImeEvent(e)) return;
+    const sid = io.getSid();
     const code = e.code || "";
+    const k = (e.key || "").toLowerCase();
     if (pressed) {
+      if (e.metaKey && (k === "c" || code === "KeyC") && sid !== TERM_SURFACE) {
+        if (lastClipboardText) {
+          e.preventDefault();
+          writeClipboard(lastClipboardText);
+          if (code) suppressedCodes.add(code);
+          return;
+        }
+      }
       if (shouldPassToBrowser(e, sid)) {
         if (code) suppressedCodes.add(code);
         return;
@@ -446,54 +1039,127 @@ function bindSurfaceEvents(win, cvs, getSid) {
       return;
     }
     e.preventDefault();
-    sendWasmKey(sid, code, e.key, pressed, e.repeat, modsFromEvent(e));
-    drainHostEvents();
+    const extra = pressed ? consumeStickyMods(e.key) : 0;
+    io.key(code, e.key || "", pressed, e.repeat, modsFromEvent(e) | extra);
   }
 
   win.addEventListener("keydown", (e) => sendKey(e, true));
   win.addEventListener("keyup", (e) => sendKey(e, false));
 
+  win.addEventListener("copy", (e) => {
+    if (isOverlayInput(e.target)) return;
+    if (pendingCopyText !== null) {
+      if (e.clipboardData) {
+        e.clipboardData.setData("text/plain", pendingCopyText);
+        e.preventDefault();
+      }
+      return;
+    }
+    if (io.active() && io.requestCopy) {
+      inNativeCopyEvent = true;
+      try {
+        io.requestCopy();
+      } finally {
+        inNativeCopyEvent = false;
+      }
+    }
+    if (!lastClipboardText || !e.clipboardData) return;
+    e.clipboardData.setData("text/plain", lastClipboardText);
+    e.preventDefault();
+    showCopyToast("Copied", false);
+  });
+
   win.addEventListener("paste", (e) => {
-    if (!wasm) return;
+    if (!io.active() || isOverlayInput(e.target)) return;
     const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
     if (!text) return;
     e.preventDefault();
-    withBytes(encoder.encode(text), (ptr, len) => wasm.wasm_surface_paste(getSid(), ptr, len));
-    drainHostEvents();
+    io.paste(text);
+    resetIme();
   });
 
   win.addEventListener("focus", () => {
-    if (!wasm) return;
-    const sid = getSid();
-    focusedSid = sid;
-    wasm.wasm_surface_focus(sid, 1);
-    drainHostEvents();
+    if (!io.active()) return;
+    io.focus(true);
     const clip = win.navigator && win.navigator.clipboard;
     if (clip && clip.readText) {
       clip.readText().then((t) => {
-        if (t && wasm) {
-          withBytes(encoder.encode(t), (ptr, len) => wasm.wasm_clipboard(ptr, len));
-          drainHostEvents();
-        }
+        if (t && io.active()) io.clipboard(t);
       }).catch(() => {});
     }
   });
 
   win.addEventListener("blur", () => {
     suppressedCodes.clear();
-    if (!wasm) return;
-    wasm.wasm_surface_focus(getSid(), 0);
-    drainHostEvents();
+    if (!io.active()) return;
+    io.focus(false);
   });
 
-  win.addEventListener("resize", () => {
-    if (!wasm) return;
-    wasm.wasm_surface_resize(
-      getSid(),
-      Math.max(320, win.innerWidth),
-      Math.max(200, win.innerHeight)
-    );
-    drainHostEvents();
+  const onViewportChange = () => syncViewport(false);
+  win.addEventListener("resize", onViewportChange);
+  if (win.visualViewport) {
+    win.visualViewport.addEventListener("resize", onViewportChange);
+    win.visualViewport.addEventListener("scroll", onViewportChange);
+  }
+
+  syncViewport(false);
+
+  const ctrl = { focusInput, writeClipboard, syncViewport, getViewport, isTouchMode: () => touchMode };
+  winControllers.set(win, ctrl);
+  return ctrl;
+}
+
+function bindSurfaceEvents(win, cvs, getSid) {
+  return bindSurfaceController(win, cvs, {
+    active: () => Boolean(wasm),
+    getSid,
+    mouseMove: (x, y) => {
+      wasm.wasm_surface_mouse_move(getSid(), x, y);
+      drainHostEvents();
+    },
+    mouseButton: (btn, pressed, mods) => {
+      const sid = getSid();
+      if (pressed) focusedSid = sid;
+      wasm.wasm_surface_mouse_button(sid, btn, pressed ? 1 : 0, mods);
+      drainHostEvents();
+    },
+    selectClick: (mode, mods) => {
+      const sid = getSid();
+      focusedSid = sid;
+      wasm.wasm_surface_select(sid, mode, mods);
+      drainHostEvents();
+    },
+    wheel: (dx, dy, mods) => {
+      wasm.wasm_surface_wheel(getSid(), dx, dy, mods);
+      drainHostEvents();
+    },
+    key: (code, key, pressed, repeat, mods) => {
+      sendWasmKey(getSid(), code, key, pressed, repeat, mods);
+      drainHostEvents();
+    },
+    paste: (text) => {
+      withBytes(encoder.encode(text), (ptr, len) => wasm.wasm_surface_paste(getSid(), ptr, len));
+      drainHostEvents();
+    },
+    clipboard: (text) => {
+      withBytes(encoder.encode(text), (ptr, len) => wasm.wasm_clipboard(ptr, len));
+      drainHostEvents();
+    },
+    requestCopy: () => {
+      const ok = wasm.wasm_surface_copy(getSid()) !== 0;
+      drainHostEvents();
+      return ok;
+    },
+    focus: (focused) => {
+      const sid = getSid();
+      if (focused) focusedSid = sid;
+      wasm.wasm_surface_focus(sid, focused ? 1 : 0);
+      drainHostEvents();
+    },
+    resize: (w, h) => {
+      wasm.wasm_surface_resize(getSid(), w, h);
+      drainHostEvents();
+    },
   });
 }
 
@@ -561,8 +1227,8 @@ function attachChildTab(sid, sessionId, gen, childWin, childCanvas) {
   childWin.document.title = `${title} — crystalX`;
   childCanvas.style.cursor = surfaceCursors.get(sid) || "default";
   const childCtx = childCanvas.getContext("2d", { alpha: false });
-  const w = Math.max(320, childWin.innerWidth || window.innerWidth);
-  const h = Math.max(200, childWin.innerHeight || window.innerHeight);
+  const w = Math.max(MIN_W, childWin.innerWidth || window.innerWidth);
+  const h = Math.max(MIN_H, childWin.innerHeight || window.innerHeight);
   const entry = {
     kind: "direct",
     gen,
@@ -578,7 +1244,10 @@ function attachChildTab(sid, sessionId, gen, childWin, childCanvas) {
   xTabs.set(sid, entry);
   focusedSid = sid;
 
-  bindSurfaceEvents(childWin, childCanvas, () => sid);
+  const childCtrl = bindSurfaceEvents(childWin, childCanvas, () => sid);
+  const initVp = childCtrl.getViewport();
+  entry.w = initVp.w;
+  entry.h = initVp.h;
 
   function onChildClosed() {
     const cur = xTabs.get(sid);
@@ -591,7 +1260,7 @@ function attachChildTab(sid, sessionId, gen, childWin, childCanvas) {
   childWin.addEventListener("pagehide", onChildClosed);
   childWin.addEventListener("unload", onChildClosed);
 
-  wasm.wasm_surface_resize(sid, w, h);
+  wasm.wasm_surface_resize(sid, entry.w, entry.h);
   wasm.wasm_surface_mark_dirty(sid);
   wasm.wasm_surface_focus(sid, 1);
   drainHostEvents();
@@ -604,13 +1273,11 @@ function attachChildTab(sid, sessionId, gen, childWin, childCanvas) {
       onChildClosed();
       return;
     }
-    const cw = Math.max(320, childWin.innerWidth || 0);
-    const ch = Math.max(200, childWin.innerHeight || 0);
-    if (childWin.innerWidth > 0 && (cw !== entry.w || ch !== entry.h)) {
-      entry.w = cw;
-      entry.h = ch;
-      wasm.wasm_surface_resize(sid, cw, ch);
-      drainHostEvents();
+    const vp = childCtrl.getViewport();
+    if (childWin.innerWidth > 0 && (vp.w !== entry.w || vp.h !== entry.h)) {
+      entry.w = vp.w;
+      entry.h = vp.h;
+      childCtrl.syncViewport(true);
     }
     blitSurface(sid, childCanvas, childCtx, entry);
     childWin.requestAnimationFrame(tickChild);
@@ -695,8 +1362,8 @@ function attachChannelChild(sid, gen, ch, msg, popupWin) {
   const cursor = surfaceCursors.get(sid) || "default";
   try { ch.postMessage({ type: "attached", clientId, title, cursor }); } catch (_) {}
 
-  const w = Math.max(320, msg.w || window.innerWidth);
-  const h = Math.max(200, msg.h || window.innerHeight);
+  const w = Math.max(MIN_W, msg.w || window.innerWidth);
+  const h = Math.max(MIN_H, msg.h || window.innerHeight);
   wasm.wasm_surface_resize(sid, w, h);
   wasm.wasm_surface_mark_dirty(sid);
   wasm.wasm_surface_focus(sid, 1);
@@ -741,7 +1408,7 @@ function handleChannelInput(sid, ch, m) {
       wasm.wasm_surface_focus(sid, m.focused ? 1 : 0);
       break;
     case "resize":
-      wasm.wasm_surface_resize(sid, Math.max(320, m.w), Math.max(200, m.h));
+      wasm.wasm_surface_resize(sid, Math.max(MIN_W, m.w), Math.max(MIN_H, m.h));
       break;
     case "close":
       stopChannelTimers(entry);
@@ -841,17 +1508,15 @@ function handleHostEvent(ev) {
         mainSid = TERM_SURFACE;
         focusedSid = TERM_SURFACE;
         if (wasm) {
-          wasm.wasm_surface_resize(
-            TERM_SURFACE,
-            Math.max(320, window.innerWidth),
-            Math.max(200, window.innerHeight)
-          );
+          const vp = mainCtrl ? mainCtrl.getViewport() : { w: Math.max(MIN_W, window.innerWidth), h: Math.max(MIN_H, window.innerHeight) };
+          wasm.wasm_surface_resize(TERM_SURFACE, vp.w, vp.h);
           wasm.wasm_surface_mark_dirty(TERM_SURFACE);
           wasm.wasm_surface_focus(TERM_SURFACE, 1);
         }
         mainCache.img = null;
         updateInlineBar();
-        canvas.focus();
+        if (mainCtrl) mainCtrl.focusInput();
+        else canvas.focus();
       }
       renderToasts();
       break;
@@ -922,11 +1587,12 @@ function handleHostEvent(ev) {
     }
     case "clipboard_write": {
       const { text } = ev;
+      lastClipboardText = text;
       const entry = focusedSid !== mainSid ? xTabs.get(focusedSid) : null;
       if (entry && entry.kind === "direct" && !entry.win.closed) {
-        const clip = entry.win.navigator && entry.win.navigator.clipboard;
-        if (clip && clip.writeText) {
-          clip.writeText(text).catch(() => {});
+        const ctrl = winControllers.get(entry.win);
+        if (ctrl) {
+          ctrl.writeClipboard(text);
           return;
         }
       } else if (entry && entry.kind === "channel") {
@@ -935,7 +1601,9 @@ function handleHostEvent(ev) {
           return;
         } catch (_) {}
       }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
+      if (mainCtrl) {
+        mainCtrl.writeClipboard(text);
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).catch(() => {});
       }
       break;
@@ -955,8 +1623,9 @@ function showInline(sid) {
   mainSid = sid;
   focusedSid = sid;
   if (wasm) {
+    const vp = mainCtrl ? mainCtrl.getViewport() : { w: Math.max(MIN_W, window.innerWidth), h: Math.max(MIN_H, window.innerHeight) };
     wasm.wasm_surface_focus(old, 0);
-    wasm.wasm_surface_resize(sid, Math.max(320, window.innerWidth), Math.max(200, window.innerHeight));
+    wasm.wasm_surface_resize(sid, vp.w, vp.h);
     wasm.wasm_surface_mark_dirty(sid);
     wasm.wasm_surface_focus(sid, 1);
     drainHostEvents();
@@ -964,7 +1633,8 @@ function showInline(sid) {
   mainCache.img = null;
   updateInlineBar();
   renderToasts();
-  canvas.focus();
+  if (mainCtrl) mainCtrl.focusInput();
+  else canvas.focus();
   blitSurface(mainSid, canvas, ctx, mainCache);
 }
 
@@ -977,8 +1647,9 @@ function showTerminal() {
   mainSid = TERM_SURFACE;
   focusedSid = TERM_SURFACE;
   if (wasm) {
+    const vp = mainCtrl ? mainCtrl.getViewport() : { w: Math.max(MIN_W, window.innerWidth), h: Math.max(MIN_H, window.innerHeight) };
     wasm.wasm_surface_focus(prev, 0);
-    wasm.wasm_surface_resize(TERM_SURFACE, Math.max(320, window.innerWidth), Math.max(200, window.innerHeight));
+    wasm.wasm_surface_resize(TERM_SURFACE, vp.w, vp.h);
     wasm.wasm_surface_mark_dirty(TERM_SURFACE);
     wasm.wasm_surface_focus(TERM_SURFACE, 1);
     drainHostEvents();
@@ -986,7 +1657,8 @@ function showTerminal() {
   mainCache.img = null;
   updateInlineBar();
   renderToasts();
-  canvas.focus();
+  if (mainCtrl) mainCtrl.focusInput();
+  else canvas.focus();
   blitSurface(mainSid, canvas, ctx, mainCache);
 }
 
@@ -1109,10 +1781,12 @@ function startX11Child(sid, sessionId, gen) {
   const clientId = makeId();
   const ch = new BroadcastChannel(channelName(sessionId, sid, gen));
   const imgCache = { img: null };
-  const suppressedCodes = new Set();
   let attached = false;
   let closedByParent = false;
   let releaseLock = null;
+  let childCtrl = null;
+  let lastX = 0;
+  let lastY = 0;
 
   function dropLock() {
     if (releaseLock) {
@@ -1140,7 +1814,8 @@ function startX11Child(sid, sessionId, gen) {
         clearTimeout(attachTimer);
         document.title = `${m.title || "X11"} — crystalX`;
         if (m.cursor) canvas.style.cursor = m.cursor;
-        canvas.focus();
+        if (childCtrl) childCtrl.focusInput();
+        else canvas.focus();
         break;
       case "frame": {
         attached = true;
@@ -1171,11 +1846,15 @@ function startX11Child(sid, sessionId, gen) {
         break;
       case "focus":
         window.focus();
-        canvas.focus();
+        if (childCtrl) childCtrl.focusInput();
+        else canvas.focus();
         break;
       case "clipboard_write":
-        if (m.text && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(m.text).catch(() => {});
+        if (m.text) {
+          if (childCtrl) childCtrl.writeClipboard(m.text);
+          else if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(m.text).catch(() => {});
+          }
         }
         break;
       case "closed":
@@ -1189,126 +1868,37 @@ function startX11Child(sid, sessionId, gen) {
     }
   };
 
-  canvas.addEventListener("pointermove", (e) => {
-    if (!attached) return;
-    const r = canvas.getBoundingClientRect();
-    ch.postMessage({ type: "mouse_move", clientId, x: e.clientX - r.left, y: e.clientY - r.top });
-  });
-
-  canvas.addEventListener("pointerdown", (e) => {
-    if (!attached) return;
-    canvas.focus();
-    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    const r = canvas.getBoundingClientRect();
-    ch.postMessage({
-      type: "mouse_btn",
-      clientId,
-      x: e.clientX - r.left,
-      y: e.clientY - r.top,
-      btn: e.button,
-      pressed: true,
-      mods: modsFromEvent(e),
-    });
-    e.preventDefault();
-  });
-
-  canvas.addEventListener("pointerup", (e) => {
-    if (!attached) return;
-    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
-    const r = canvas.getBoundingClientRect();
-    ch.postMessage({
-      type: "mouse_btn",
-      clientId,
-      x: e.clientX - r.left,
-      y: e.clientY - r.top,
-      btn: e.button,
-      pressed: false,
-      mods: modsFromEvent(e),
-    });
-    e.preventDefault();
-  });
-
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
-  canvas.addEventListener(
-    "wheel",
-    (e) => {
-      if (!attached) return;
-      e.preventDefault();
-      let dx = e.deltaX;
-      let dy = e.deltaY;
-      if (e.deltaMode === 1) {
-        dx *= 20;
-        dy *= 20;
-      } else if (e.deltaMode === 2) {
-        dx *= window.innerWidth;
-        dy *= window.innerHeight;
-      }
-      ch.postMessage({ type: "wheel", clientId, dx, dy, mods: modsFromEvent(e) });
+  childCtrl = bindSurfaceController(window, canvas, {
+    active: () => attached,
+    getSid: () => sid,
+    mouseMove: (x, y) => {
+      lastX = x;
+      lastY = y;
+      ch.postMessage({ type: "mouse_move", clientId, x, y });
     },
-    { passive: false }
-  );
-
-  function forwardKey(e, pressed) {
-    if (!attached) return;
-    const code = e.code || "";
-    if (pressed) {
-      if (shouldPassToBrowser(e, sid)) {
-        if (code) suppressedCodes.add(code);
-        return;
-      }
-    } else if (code && suppressedCodes.delete(code)) {
-      return;
-    } else if (shouldPassToBrowser(e, sid)) {
-      return;
-    }
-    e.preventDefault();
-    ch.postMessage({
-      type: "key",
-      clientId,
-      code,
-      key: e.key || "",
-      pressed,
-      repeat: e.repeat,
-      mods: modsFromEvent(e),
-    });
-  }
-
-  window.addEventListener("keydown", (e) => forwardKey(e, true));
-  window.addEventListener("keyup", (e) => forwardKey(e, false));
-
-  window.addEventListener("paste", (e) => {
-    if (!attached) return;
-    const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
-    if (!text) return;
-    e.preventDefault();
-    ch.postMessage({ type: "paste", clientId, text });
-  });
-
-  window.addEventListener("focus", () => {
-    if (!attached) return;
-    ch.postMessage({ type: "focus", clientId, focused: true });
-    if (navigator.clipboard && navigator.clipboard.readText) {
-      navigator.clipboard.readText().then((t) => {
-        if (t && attached) ch.postMessage({ type: "clipboard", clientId, text: t });
-      }).catch(() => {});
-    }
-  });
-
-  window.addEventListener("blur", () => {
-    suppressedCodes.clear();
-    if (!attached) return;
-    ch.postMessage({ type: "focus", clientId, focused: false });
-  });
-
-  window.addEventListener("resize", () => {
-    if (!attached) return;
-    ch.postMessage({
-      type: "resize",
-      clientId,
-      w: Math.max(320, window.innerWidth),
-      h: Math.max(200, window.innerHeight),
-    });
+    mouseButton: (btn, pressed, mods) => {
+      ch.postMessage({ type: "mouse_btn", clientId, x: lastX, y: lastY, btn, pressed, mods });
+    },
+    selectClick: null,
+    wheel: (dx, dy, mods) => {
+      ch.postMessage({ type: "wheel", clientId, dx, dy, mods });
+    },
+    key: (code, key, pressed, repeat, mods) => {
+      ch.postMessage({ type: "key", clientId, code, key, pressed, repeat, mods });
+    },
+    paste: (text) => {
+      ch.postMessage({ type: "paste", clientId, text });
+    },
+    clipboard: (text) => {
+      ch.postMessage({ type: "clipboard", clientId, text });
+    },
+    requestCopy: null,
+    focus: (focused) => {
+      ch.postMessage({ type: "focus", clientId, focused });
+    },
+    resize: (w, h) => {
+      ch.postMessage({ type: "resize", clientId, w, h });
+    },
   });
 
   function notifyClosed() {
@@ -1325,11 +1915,12 @@ function startX11Child(sid, sessionId, gen) {
   window.addEventListener("unload", notifyClosed);
 
   function sendAttach(hasLock) {
+    const vp = childCtrl.getViewport();
     ch.postMessage({
       type: "attach",
       clientId,
-      w: Math.max(320, window.innerWidth),
-      h: Math.max(200, window.innerHeight),
+      w: vp.w,
+      h: vp.h,
       hasLock,
     });
   }
@@ -1402,9 +1993,13 @@ async function start() {
 
   wasm = instance.exports;
   const scale = getScale();
-  wasm.wasm_init(Math.max(320, window.innerWidth), Math.max(200, window.innerHeight), scale);
+  const initW = Math.max(MIN_W, Math.floor((window.visualViewport ? window.visualViewport.width : window.innerWidth) || 800));
+  const initH = Math.max(MIN_H, Math.floor((window.visualViewport ? window.visualViewport.height : window.innerHeight) || 600));
+  wasm.wasm_init(initW, initH, scale);
 
-  bindSurfaceEvents(window, canvas, () => mainSid);
+  mainCtrl = bindSurfaceEvents(window, canvas, () => mainSid);
+  mainCtrl.syncViewport(true);
+  if (!mainCtrl.isTouchMode()) mainCtrl.focusInput();
 
   inlineTermBtn.addEventListener("click", showTerminal);
   inlinePopoutBtn.addEventListener("click", () => {

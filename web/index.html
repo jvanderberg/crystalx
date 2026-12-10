@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>crystalX</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -17,12 +17,106 @@
     -webkit-user-select: none;
   }
   #screen {
+    position: fixed;
+    top: 0;
+    left: 0;
     display: block;
     width: 100vw;
     height: 100vh;
     outline: none;
     touch-action: none;
   }
+  #ime {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    resize: none;
+    overflow: hidden;
+    font-size: 16px;
+    line-height: 1;
+    color: transparent;
+    background: transparent;
+    caret-color: transparent;
+    pointer-events: none;
+    user-select: text;
+    -webkit-user-select: text;
+    z-index: 1;
+  }
+  #touch-bar {
+    position: fixed;
+    left: 0;
+    bottom: 0;
+    width: 100%;
+    height: 42px;
+    padding: 4px 6px;
+    background: rgba(22, 24, 29, 0.96);
+    border-top: 1px solid #2e3440;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+    z-index: 30;
+    touch-action: manipulation;
+  }
+  #touch-bar::-webkit-scrollbar { display: none; }
+  #touch-bar.hidden { display: none; }
+  .tbtn {
+    flex: 0 0 auto;
+    min-width: 36px;
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 6px;
+    background: #2c323c;
+    color: #eef1f5;
+    border: 1px solid #3e4451;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .tbtn.active {
+    background: #61afef;
+    color: #0f1115;
+    border-color: #61afef;
+  }
+  #paste-input {
+    width: 150px;
+    background: #0f1115;
+    color: #eef1f5;
+    border: 1px solid #3e4451;
+    border-radius: 5px;
+    padding: 3px 7px;
+    font-size: 16px;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  #kbd-fab {
+    display: none;
+    width: 40px;
+    height: 36px;
+    border-radius: 8px;
+    background: rgba(26, 29, 35, 0.92);
+    border: 1px solid #3e4451;
+    color: #eef1f5;
+    font-size: 18px;
+    line-height: 1;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    touch-action: manipulation;
+  }
+  #kbd-fab.visible { display: flex; }
   #inline-bar {
     position: fixed;
     top: 10px;
@@ -112,6 +206,7 @@
 </head>
 <body>
 <canvas id="screen" tabindex="0"></canvas>
+<textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard input"></textarea>
 <div id="inline-bar" class="hidden">
   <span id="inline-title"></span>
   <button id="inline-term" class="btn" type="button">Terminal</button>
@@ -120,10 +215,33 @@
 </div>
 <div id="hud">
   <div id="x11-toasts"></div>
+  <div id="paste-box" class="pill hidden">
+    <input id="paste-input" type="text" placeholder="Paste here…" autocomplete="off">
+    <button id="paste-send" class="btn btn-primary" type="button">Send</button>
+    <button id="paste-close" class="btn-close" type="button" title="Close">&times;</button>
+  </div>
+  <div id="copy-toast" class="pill hidden">
+    <span id="copy-toast-text">Copied</span>
+    <button id="copy-toast-btn" class="btn btn-primary" type="button" style="display:none">Copy</button>
+  </div>
   <div id="status" class="pill">
     <span id="status-text">Loading crystalX…</span>
     <button id="reconnect" class="btn btn-primary" type="button" style="display:none">Reconnect</button>
   </div>
+  <button id="kbd-fab" type="button" title="Show keyboard" aria-label="Show keyboard">&#9000;</button>
+</div>
+<div id="touch-bar" class="hidden" role="toolbar" aria-label="Terminal keys">
+  <button type="button" class="tbtn" data-key="Escape">Esc</button>
+  <button type="button" class="tbtn" data-key="Tab">Tab</button>
+  <button type="button" class="tbtn" data-mod="ctrl">Ctrl</button>
+  <button type="button" class="tbtn" data-mod="alt">Alt</button>
+  <button type="button" class="tbtn" data-key="ArrowLeft">&larr;</button>
+  <button type="button" class="tbtn" data-key="ArrowUp">&uarr;</button>
+  <button type="button" class="tbtn" data-key="ArrowDown">&darr;</button>
+  <button type="button" class="tbtn" data-key="ArrowRight">&rarr;</button>
+  <button type="button" class="tbtn" data-act="copy">Copy</button>
+  <button type="button" class="tbtn" data-act="paste">Paste</button>
+  <button type="button" class="tbtn" data-act="kbd" title="Toggle keyboard">&#9000;</button>
 </div>
 <script type="module" src="/app.js"></script>
 </body>
