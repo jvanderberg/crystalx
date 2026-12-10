@@ -1086,7 +1086,7 @@ impl WebTerm {
                     cv.fill(x, y, 1, cell.h, CURSOR);
                     cv.fill(x + cell.w - 1, y, 1, cell.h, CURSOR);
                 }
-                if cl.ch != ' ' && (cl.flags & F_HIDDEN) == 0 {
+                if cl.ch != ' ' && (cl.flags & F_HIDDEN) == 0 && !cv.box_char(cl.ch, x, y, cell.w, cell.h, fg) {
                     let style = ((cl.flags & F_BOLD) != 0) as usize + (((cl.flags & F_ITALIC) != 0) as usize) * 2;
                     let face = MONO + style;
                     if let Some(f) = kit.face_for(face, cl.ch) {
@@ -1131,5 +1131,62 @@ mod tests {
         let mut t = WebTerm::new(20, 5);
         t.feed(b"\x1b[3;7H\x1b[6n");
         assert_eq!(t.take_replies(), vec![b"\x1b[3;7R".to_vec()]);
+    }
+
+    #[test]
+    fn box_drawing_spans_cell_padding_at_all_dpi_scales() {
+        let kit = Kit::new();
+        for scale in 1..=4 {
+            let cell = CellSize::new(&kit, 13.0, scale);
+            let mut t = WebTerm::new(8, 5);
+            t.feed("┌──┬──┐\r\n│  │  │\r\n├──┼──┤\r\n│  │  │\r\n└──┴──┘".as_bytes());
+            let fw = cell.w * 8;
+            let fh = cell.h * 5;
+            let mut frame = vec![BG; (fw * fh) as usize];
+            {
+                let mut cv = Canvas::new(fw, fh, &mut frame);
+                t.render(&kit, &mut cv, 0, 0, cell, false);
+            }
+            // Find x column(s) of left border '│' in row 1, and verify zero gaps from row 0 top bar down to row 4 bottom bar
+            let row1_mid = cell.h + cell.h / 2;
+            let left_xs: Vec<i32> = (0..cell.w).filter(|&x| frame[(row1_mid * fw + x) as usize] == FG).collect();
+            assert!(!left_xs.is_empty(), "scale {scale}: left border missing");
+            let top_ys: Vec<i32> = (0..cell.h).filter(|&y| frame[(y * fw + cell.w + cell.w / 2) as usize] == FG).collect();
+            let bot_ys: Vec<i32> = (4 * cell.h..5 * cell.h)
+                .filter(|&y| frame[(y * fw + cell.w + cell.w / 2) as usize] == FG)
+                .collect();
+            assert!(!top_ys.is_empty() && !bot_ys.is_empty());
+            for &x in &left_xs {
+                for y in top_ys[0]..=*bot_ys.last().unwrap() {
+                    assert_eq!(frame[(y * fw + x) as usize], FG, "scale {scale}: vertical gap at ({x}, {y})");
+                }
+            }
+            // Verify center tee/cross '┼' vertical column (col 3) is also completely unbroken
+            let mid_xs: Vec<i32> = (3 * cell.w..4 * cell.w)
+                .filter(|&x| frame[(row1_mid * fw + x) as usize] == FG)
+                .collect();
+            assert!(!mid_xs.is_empty());
+            for &x in &mid_xs {
+                for y in top_ys[0]..=*bot_ys.last().unwrap() {
+                    assert_eq!(frame[(y * fw + x) as usize], FG, "scale {scale}: middle vertical gap at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_box_drawing_is_not_drawn() {
+        let kit = Kit::new();
+        let cell = CellSize::new(&kit, 13.0, 2);
+        let mut t = WebTerm::new(4, 2);
+        t.feed("\x1b[?25l\x1b[8m┌─┐\x1b[0m".as_bytes());
+        let fw = cell.w * 4;
+        let fh = cell.h * 2;
+        let mut frame = vec![BG; (fw * fh) as usize];
+        {
+            let mut cv = Canvas::new(fw, fh, &mut frame);
+            t.render(&kit, &mut cv, 0, 0, cell, false);
+        }
+        assert!(frame.iter().all(|&p| p == BG));
     }
 }
