@@ -706,6 +706,7 @@ pub struct WebTerm {
     state: State,
     sel_start: Option<SelPoint>,
     sel_end: Option<SelPoint>,
+    sel_active: bool,
     selecting: bool,
     mouse_down_btn: Option<u8>,
 }
@@ -717,6 +718,7 @@ impl WebTerm {
             state: State::new(cols, rows),
             sel_start: None,
             sel_end: None,
+            sel_active: false,
             selecting: false,
             mouse_down_btn: None,
         }
@@ -875,11 +877,16 @@ impl WebTerm {
         }
     }
 
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
     pub fn begin_selection(&mut self, col: usize, view_row: usize) {
         if let Some((_, abs)) = self.visible_line(view_row) {
             let pt = SelPoint { line: abs, col: col.min(self.state.cols.saturating_sub(1)) };
             self.sel_start = Some(pt);
             self.sel_end = Some(pt);
+            self.sel_active = false;
             self.selecting = true;
         }
     }
@@ -889,29 +896,68 @@ impl WebTerm {
             return;
         }
         if let Some((_, abs)) = self.visible_line(view_row) {
-            self.sel_end = Some(SelPoint { line: abs, col: col.min(self.state.cols.saturating_sub(1)) });
+            let pt = SelPoint { line: abs, col: col.min(self.state.cols.saturating_sub(1)) };
+            if self.sel_start != Some(pt) {
+                self.sel_active = true;
+            }
+            self.sel_end = Some(pt);
         }
     }
 
     pub fn end_selection(&mut self) {
         self.selecting = false;
-        if self.sel_start == self.sel_end {
+        if !self.sel_active {
             self.sel_start = None;
             self.sel_end = None;
         }
     }
 
+    pub fn select_word(&mut self, col: usize, view_row: usize) {
+        let Some((row, abs)) = self.visible_line(view_row) else { return };
+        if row.is_empty() {
+            return;
+        }
+        let col = col.min(row.len() - 1);
+        let is_word = |c: char| !c.is_whitespace() && !matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';');
+        let target = is_word(row[col].ch);
+        let mut c0 = col;
+        while c0 > 0 && is_word(row[c0 - 1].ch) == target {
+            c0 -= 1;
+        }
+        let mut c1 = col;
+        while c1 + 1 < row.len() && is_word(row[c1 + 1].ch) == target {
+            c1 += 1;
+        }
+        self.sel_start = Some(SelPoint { line: abs, col: c0 });
+        self.sel_end = Some(SelPoint { line: abs, col: c1 });
+        self.sel_active = true;
+        self.selecting = false;
+    }
+
+    pub fn select_line(&mut self, view_row: usize) {
+        let Some((row, abs)) = self.visible_line(view_row) else { return };
+        if row.is_empty() {
+            return;
+        }
+        let last = row.len() - 1;
+        self.sel_start = Some(SelPoint { line: abs, col: 0 });
+        self.sel_end = Some(SelPoint { line: abs, col: last });
+        self.sel_active = true;
+        self.selecting = false;
+    }
+
     pub fn clear_selection(&mut self) {
         self.sel_start = None;
         self.sel_end = None;
+        self.sel_active = false;
         self.selecting = false;
     }
 
     fn sel_range(&self) -> Option<(SelPoint, SelPoint)> {
-        let (a, b) = (self.sel_start?, self.sel_end?);
-        if a == b {
+        if !self.sel_active {
             return None;
         }
+        let (a, b) = (self.sel_start?, self.sel_end?);
         if (a.line, a.col) <= (b.line, b.col) {
             Some((a, b))
         } else {
@@ -929,8 +975,12 @@ impl WebTerm {
             } else {
                 self.state.grid.get(abs - sb_len)?
             };
-            let c0 = if abs == start.line { start.col } else { 0 };
-            let c1 = if abs == end.line { end.col.min(row.len().saturating_sub(1)) } else { row.len().saturating_sub(1) };
+            if row.is_empty() {
+                continue;
+            }
+            let last = row.len() - 1;
+            let c1 = if abs == end.line { end.col.min(last) } else { last };
+            let c0 = if abs == start.line { start.col.min(c1) } else { 0 };
             let mut line: String = row[c0..=c1].iter().map(|c| c.ch).collect();
             let trimmed = line.trim_end_matches(' ');
             line.truncate(trimmed.len());
@@ -1188,5 +1238,26 @@ mod tests {
             t.render(&kit, &mut cv, 0, 0, cell, false);
         }
         assert!(frame.iter().all(|&p| p == BG));
+    }
+
+    #[test]
+    fn word_line_and_drag_selection() {
+        let mut t = WebTerm::new(30, 3);
+        t.feed(b"echo /etc/hostname a\r\nsecond line");
+        t.select_word(8, 0);
+        assert_eq!(t.selected_text().as_deref(), Some("/etc/hostname"));
+        t.select_word(19, 0);
+        assert_eq!(t.selected_text().as_deref(), Some("a"));
+        t.select_line(1);
+        assert_eq!(t.selected_text().as_deref(), Some("second line"));
+        // Plain click without dragging clears selection
+        t.begin_selection(2, 0);
+        t.end_selection();
+        assert_eq!(t.selected_text(), None);
+        // Drag selection
+        t.begin_selection(0, 0);
+        t.update_selection(3, 0);
+        t.end_selection();
+        assert_eq!(t.selected_text().as_deref(), Some("echo"));
     }
 }

@@ -385,3 +385,45 @@ pub fn from_dom_code(code: &str) -> Option<u8> {
     };
     Some(e + 8)
 }
+
+/// Fallback mapping from W3C `KeyboardEvent.key` (e.g. mobile virtual keyboards
+/// and IME input where `KeyboardEvent.code` is empty) to `(keycode, needs_shift)`.
+pub fn from_dom_key(key: &str) -> Option<(u8, bool)> {
+    let sym = match key {
+        "Escape" => 0xff1b,
+        "Backspace" => 0xff08,
+        "Tab" => 0xff09,
+        "Enter" => 0xff0d,
+        "Home" => 0xff50,
+        "ArrowLeft" => 0xff51,
+        "ArrowUp" => 0xff52,
+        "ArrowRight" => 0xff53,
+        "ArrowDown" => 0xff54,
+        "PageUp" => 0xff55,
+        "PageDown" => 0xff56,
+        "End" => 0xff57,
+        "Insert" => 0xff63,
+        "Delete" => 0xffff,
+        "F1" => 0xffbe,
+        "F2" => 0xffbf,
+        "F3" => 0xffc0,
+        "F4" => 0xffc1,
+        "F5" => 0xffc2,
+        "F6" => 0xffc3,
+        "F7" => 0xffc4,
+        "F8" => 0xffc5,
+        "F9" => 0xffc6,
+        "F10" => 0xffc7,
+        "F11" => 0xffc8,
+        "F12" => 0xffc9,
+        _ => {
+            let mut chars = key.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || !ch.is_ascii() || (ch as u32) < 0x20 {
+                return None;
+            }
+            ch as u32
+        }
+    };
+    for_keysym(sym)
+}
