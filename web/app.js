@@ -770,11 +770,12 @@ function bindSurfaceController(win, cvs, io) {
   }
 
   if (touchBar) {
+    // Keep focus on #ime while a button is pressed: if the button took focus,
+    // #ime's blur would hide this bar before the tap's click arrived, and the
+    // click would land on the canvas instead.
     touchBar.addEventListener("mousedown", (e) => {
       const btn = e.target && e.target.closest ? e.target.closest("button") : null;
-      if (btn && btn.dataset.act !== "kbd" && btn.dataset.act !== "paste") {
-        e.preventDefault();
-      }
+      if (btn) e.preventDefault();
     });
     touchBar.addEventListener("click", (e) => {
       const btn = e.target && e.target.closest ? e.target.closest("button") : null;
