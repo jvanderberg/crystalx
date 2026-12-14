@@ -331,18 +331,28 @@ function scheduleAllChannelFlushes() {
   }
 }
 
+// Whether a key event is the letter `letter`: by the layout's key, or by the
+// physical key when the layout doesn't put a Latin letter there (Cyrillic,
+// Greek...), so shortcuts work in any layout. Matches is_key in web_app.rs.
+function isKey(e, letter) {
+  const k = e.key || "";
+  if (k.length === 1 && /[a-z]/i.test(k)) return k.toLowerCase() === letter;
+  return e.code === `Key${letter.toUpperCase()}`;
+}
+
 function shouldPassToBrowser(e, sid) {
   const k = (e.key || "").toLowerCase();
   // Let browser handle paste so the native paste event fires cleanly (keep
   // Ctrl+Shift+V native to X11 apps such as xterm, where Ctrl+Shift+V is a
   // keybinding; Cmd+V works on both).
-  if (e.metaKey && (k === "v" || e.code === "KeyV")) return true;
-  if (sid === TERM_SURFACE && e.ctrlKey && e.shiftKey && (k === "v" || e.code === "KeyV")) return true;
+  if (e.metaKey && isKey(e, "v")) return true;
+  if (sid === TERM_SURFACE && e.ctrlKey && e.shiftKey && isKey(e, "v")) return true;
   // On macOS, let Cmd+* shortcuts (Cmd+T, Cmd+W, Cmd+1..9, Cmd+R, Cmd+L,
   // Cmd+Q, Cmd+Option+I, etc.) control real browser tabs/windows; keep Cmd+C
-  // handled here so terminal & X11 selection copy works even on plain HTTP.
+  // in the terminal so its selection copy works even on plain HTTP. (sendKey
+  // copies an X11 surface's clipboard on Cmd+C before it gets here.)
   if (e.metaKey) {
-    if (k === "c" || e.code === "KeyC") return false;
+    if (sid === TERM_SURFACE && isKey(e, "c")) return false;
     return true;
   }
   // Browser reload, DevTools, and Ctrl+Tab / Ctrl+PageUp/Down tab switching.
@@ -511,7 +521,10 @@ function bindSurfaceController(win, cvs, io) {
   }
 
   function focusInput() {
-    if (ime) {
+    // On a desktop, X11 surfaces take keys on the canvas, as before #ime:
+    // in a textarea, macOS dead keys and Option accents become compositions,
+    // and X11 gets only their result, which it can't map to a keycode.
+    if (ime && (touchMode || io.getSid() === TERM_SURFACE)) {
       if (!composing) resetIme();
       if (doc.activeElement !== ime) {
         try {
@@ -589,7 +602,11 @@ function bindSurfaceController(win, cvs, io) {
     if (inNativeCopyEvent) {
       return true;
     }
-    if (copyViaExecCommand(text)) {
+    // execCommand('copy') needs a click or key press, and swaps #ime's text
+    // while it runs: skip it for clipboard writes that arrive on their own
+    // (an X11 app setting CLIPBOARD) and during a soft-keyboard composition.
+    const ua = win.navigator && win.navigator.userActivation;
+    if ((!ua || ua.isActive) && !composing && copyViaExecCommand(text)) {
       showCopyToast("Copied", false);
       return true;
     }
@@ -609,7 +626,9 @@ function bindSurfaceController(win, cvs, io) {
     if (io.active() && io.requestCopy && io.requestCopy()) {
       return true;
     }
-    if (lastClipboardText) {
+    // The terminal copies its selection or nothing; an X11 surface's
+    // selection is the last clipboard text its apps set.
+    if (io.getSid() !== TERM_SURFACE && lastClipboardText) {
       return writeClipboard(lastClipboardText);
     }
     return false;
@@ -905,6 +924,7 @@ function bindSurfaceController(win, cvs, io) {
       return;
     }
 
+    if (e.pointerType === "mouse") setTouchMode(false);
     focusInput();
     try { cvs.setPointerCapture(e.pointerId); } catch (_) {}
     const mods = modsFromEvent(e);
@@ -1021,9 +1041,8 @@ function bindSurfaceController(win, cvs, io) {
     if (isImeEvent(e)) return;
     const sid = io.getSid();
     const code = e.code || "";
-    const k = (e.key || "").toLowerCase();
     if (pressed) {
-      if (e.metaKey && (k === "c" || code === "KeyC") && sid !== TERM_SURFACE) {
+      if (e.metaKey && isKey(e, "c") && sid !== TERM_SURFACE) {
         if (lastClipboardText) {
           e.preventDefault();
           writeClipboard(lastClipboardText);
@@ -1057,14 +1076,16 @@ function bindSurfaceController(win, cvs, io) {
       }
       return;
     }
+    let copied = false;
     if (io.active() && io.requestCopy) {
       inNativeCopyEvent = true;
       try {
-        io.requestCopy();
+        copied = io.requestCopy();
       } finally {
         inNativeCopyEvent = false;
       }
     }
+    if (!copied && io.getSid() === TERM_SURFACE) return;
     if (!lastClipboardText || !e.clipboardData) return;
     e.clipboardData.setData("text/plain", lastClipboardText);
     e.preventDefault();

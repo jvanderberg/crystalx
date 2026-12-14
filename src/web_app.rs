@@ -36,6 +36,17 @@ fn clamp_dim(v: f64, min: f64) -> Option<f64> {
     Some(v.clamp(min, MAX_DIM))
 }
 
+/// Whether a key event is the letter `letter` (lowercase ASCII): by the
+/// layout's key, or by the physical key when the layout doesn't put a Latin
+/// letter there (Cyrillic, Greek...), so shortcuts work in any layout.
+fn is_key(key: &str, code: &str, letter: char) -> bool {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => c.eq_ignore_ascii_case(&letter),
+        _ => code.strip_prefix("Key").is_some_and(|k| k.eq_ignore_ascii_case(letter.encode_utf8(&mut [0; 4]))),
+    }
+}
+
 fn mod_bits(m: u8) -> u16 {
     ((m & MOD_SHIFT) != 0) as u16
         | (((m & MOD_CTRL) != 0) as u16) << 2
@@ -933,20 +944,23 @@ impl WebApp {
                     }
                 }
             } else {
-                let was = self.term_pressed;
-                self.term_pressed = false;
-                if was {
-                    if let Some(term) = self.term.as_mut() {
-                        if term.is_selecting() && btn == 0 {
+                let was = std::mem::replace(&mut self.term_pressed, false);
+                if let Some(term) = self.term.as_mut() {
+                    if term.is_selecting() {
+                        // Only the left button ends a drag-selection: releasing
+                        // another button mid-drag leaves it going.
+                        if btn == 0 {
                             term.end_selection();
                             if let Some(sel) = term.selected_text() {
                                 web_host::set_clipboard(&sel);
                             }
                             self.term_fb.dirty = true;
-                        } else if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
-                            if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
-                                web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
-                            }
+                        } else {
+                            self.term_pressed = true;
+                        }
+                    } else if was && term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+                        if let Some(b) = term.encode_mouse(btn, false, col, row, mods) {
+                            web_host::ws_send(&msg_u32_bytes(C_TERM_INPUT, TERM_ID, &b));
                         }
                     }
                 }
@@ -1060,7 +1074,7 @@ impl WebApp {
         if sid == TERM_SURFACE {
             if pressed
                 && ((mods & MOD_CTRL) != 0 && (mods & MOD_SHIFT) != 0 || (mods & MOD_META) != 0)
-                && (key.eq_ignore_ascii_case("c") || code == "KeyC")
+                && is_key(key, code, 'c')
             {
                 if let Some(term) = self.term.as_ref() {
                     if let Some(sel) = term.selected_text() {
@@ -1178,6 +1192,13 @@ impl WebApp {
             self.term_focused = focused;
             if !focused {
                 self.term_pressed = false;
+                // The button-up may never come (Alt-Tab mid-drag): end the
+                // drag here, or later motion would keep extending it.
+                if let Some(term) = self.term.as_mut() {
+                    if term.is_selecting() {
+                        term.end_selection();
+                    }
+                }
             }
             if focused {
                 self.set_x_focus(None);
@@ -1565,6 +1586,33 @@ mod tests {
         // Without Shift the app tracks the mouse: a double-click is not a
         // selection, so the caller must send it to the app as a press.
         assert!(!app.on_select_click(TERM_SURFACE, 2, 0));
+
+        // Releasing another button mid-drag doesn't end the selection; the
+        // left button's release still does.
+        app.on_mouse_move(TERM_SURFACE, PAD + 0.5 * cw, PAD + 0.5 * ch);
+        app.on_mouse_button(TERM_SURFACE, 0, true, MOD_SHIFT);
+        app.on_mouse_move(TERM_SURFACE, PAD + 2.5 * cw, PAD + 0.5 * ch);
+        app.on_mouse_button(TERM_SURFACE, 2, false, 0);
+        assert!(app.term.as_ref().unwrap().is_selecting());
+        app.on_mouse_button(TERM_SURFACE, 0, false, 0);
+        assert!(!app.term.as_ref().unwrap().is_selecting());
+        assert_eq!(app.term.as_ref().unwrap().selected_text().as_deref(), Some("hel"));
+
+        // Losing focus mid-drag ends the drag: later motion doesn't extend it.
+        app.on_mouse_move(TERM_SURFACE, PAD + 0.5 * cw, PAD + 0.5 * ch);
+        app.on_mouse_button(TERM_SURFACE, 0, true, MOD_SHIFT);
+        app.on_mouse_move(TERM_SURFACE, PAD + 1.5 * cw, PAD + 0.5 * ch);
+        app.on_focus(TERM_SURFACE, false);
+        assert!(!app.term.as_ref().unwrap().is_selecting());
+        app.on_mouse_move(TERM_SURFACE, PAD + 6.5 * cw, PAD + 0.5 * ch);
+        assert_eq!(app.term.as_ref().unwrap().selected_text().as_deref(), Some("he"));
+
+        // The copy shortcut follows the layout's letter; the physical key
+        // counts only when the layout doesn't type a Latin letter there.
+        assert!(is_key("c", "KeyC", 'c'));
+        assert!(is_key("C", "KeyI", 'c')); // Dvorak: C is on the I key
+        assert!(!is_key("j", "KeyC", 'c')); // Dvorak: J is on the C key
+        assert!(is_key("\u{441}", "KeyC", 'c')); // Russian: с
 
         // Mobile virtual keyboard fallback mapping (empty DOM code)
         assert_eq!(keymap::from_dom_key("a"), Some((38, false)));
