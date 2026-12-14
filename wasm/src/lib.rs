@@ -81,8 +81,8 @@ pub extern "C" fn wasm_surface_mouse_button(sid: u32, btn: u8, pressed: u8, mods
 }
 
 #[no_mangle]
-pub extern "C" fn wasm_surface_select(sid: u32, mode: u8, mods: u8) {
-    with_app(|a| a.on_select_click(sid, mode, mods));
+pub extern "C" fn wasm_surface_select(sid: u32, mode: u8, mods: u8) -> u32 {
+    with_app(|a| u32::from(a.on_select_click(sid, mode, mods))).unwrap_or(0)
 }
 
 #[no_mangle]

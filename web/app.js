@@ -918,11 +918,12 @@ function bindSurfaceController(win, cvs, io) {
       lastClick.x = x;
       lastClick.y = y;
       if (lastClick.count === 2 || lastClick.count === 3) {
-        multiClickHandled = true;
         io.mouseMove(x, y);
-        io.selectClick(lastClick.count, mods);
-        e.preventDefault();
-        return;
+        if (io.selectClick(lastClick.count, mods)) {
+          multiClickHandled = true;
+          e.preventDefault();
+          return;
+        }
       }
     } else {
       lastClick.count = 0;
@@ -1126,8 +1127,9 @@ function bindSurfaceEvents(win, cvs, getSid) {
     selectClick: (mode, mods) => {
       const sid = getSid();
       focusedSid = sid;
-      wasm.wasm_surface_select(sid, mode, mods);
+      const handled = wasm.wasm_surface_select(sid, mode, mods) !== 0;
       drainHostEvents();
+      return handled;
     },
     wheel: (dx, dy, mods) => {
       wasm.wasm_surface_wheel(getSid(), dx, dy, mods);

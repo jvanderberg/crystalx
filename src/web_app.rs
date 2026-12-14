@@ -1112,26 +1112,29 @@ impl WebApp {
     }
 
     /// Multi-click selection in the terminal (`mode`: 2 = word, 3 = line).
-    pub fn on_select_click(&mut self, sid: u32, mode: u8, mods: u8) {
+    /// Returns false when the click isn't a selection (another surface, or the
+    /// terminal app tracks the mouse and Shift isn't held): the caller then
+    /// sends it as an ordinary button press, so the app still sees every click.
+    pub fn on_select_click(&mut self, sid: u32, mode: u8, mods: u8) -> bool {
         if sid != TERM_SURFACE {
-            return;
+            return false;
         }
         let (col, row) = self.term_cell(self.term_ptr.0, self.term_ptr.1);
-        if let Some(term) = self.term.as_mut() {
-            if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
-                return;
-            }
-            match mode {
-                2 => term.select_word(col, row),
-                3 => term.select_line(row),
-                _ => return,
-            }
-            self.term_pressed = false;
-            if let Some(sel) = term.selected_text() {
-                web_host::set_clipboard(&sel);
-            }
-            self.term_fb.dirty = true;
+        let Some(term) = self.term.as_mut() else { return false };
+        if term.mouse_tracking() && (mods & MOD_SHIFT) == 0 {
+            return false;
         }
+        match mode {
+            2 => term.select_word(col, row),
+            3 => term.select_line(row),
+            _ => return false,
+        }
+        self.term_pressed = false;
+        if let Some(sel) = term.selected_text() {
+            web_host::set_clipboard(&sel);
+        }
+        self.term_fb.dirty = true;
+        true
     }
 
     /// Push the current terminal selection to the host clipboard, if any.
@@ -1556,8 +1559,12 @@ mod tests {
 
         // Double-click word selection with Shift during mouse tracking
         app.on_mouse_move(TERM_SURFACE, PAD + 7.5 * cw, PAD + 0.5 * ch);
-        app.on_select_click(TERM_SURFACE, 2, MOD_SHIFT);
+        assert!(app.on_select_click(TERM_SURFACE, 2, MOD_SHIFT));
         assert_eq!(app.term.as_ref().unwrap().selected_text().as_deref(), Some("world"));
+
+        // Without Shift the app tracks the mouse: a double-click is not a
+        // selection, so the caller must send it to the app as a press.
+        assert!(!app.on_select_click(TERM_SURFACE, 2, 0));
 
         // Mobile virtual keyboard fallback mapping (empty DOM code)
         assert_eq!(keymap::from_dom_key("a"), Some((38, false)));
